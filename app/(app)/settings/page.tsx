@@ -14,6 +14,8 @@ import { useStellarWallet } from "@/contexts/StellarWalletContext"
 import { stellarNetwork } from "@/lib/stellar"
 import { activeChain } from "@/lib/wagmi"
 import { shortenAddress } from "@/lib/payment-uri"
+import { useI18n } from "@/components/I18nProvider"
+import type { Locale } from "@/lib/i18n"
 import {
   exportData,
   requestAccountDeletion,
@@ -30,6 +32,7 @@ export default function SettingsPage() {
   const { evmAddress: walletAddress, walletName, disconnectWallet, connectWallet } = useWallet()
   const { stellarAddress, stellarWalletName, networkMismatch, disconnectStellar } = useStellarWallet()
   const { toast } = useToast()
+  const { locale, setLocale, t, localeLabels } = useI18n()
   const [isExporting, setIsExporting] = useState(false)
   const [deletionRequest, setDeletionRequest] = useState<DeletionRequest | null>(null)
   const [isLoadingDeletion, setIsLoadingDeletion] = useState(true)
@@ -78,9 +81,9 @@ export default function SettingsPage() {
     if (!address) return
     try {
       await navigator.clipboard.writeText(address)
-      toast({ title: "Address copied" })
+      toast({ title: t("settings.addressCopied") })
     } catch {
-      toast({ title: "Could not copy the address", variant: "destructive" })
+      toast({ title: t("settings.couldNotCopyAddress"), variant: "destructive" })
     }
   }
 
@@ -136,20 +139,42 @@ export default function SettingsPage() {
 
   return (
     <div className="mx-auto max-w-2xl space-y-6">
-      <PageHeader title="Settings" />
+      <PageHeader title={t("settings.title")} />
 
       <Card>
         <CardHeader>
-          <CardTitle className="text-base">Wallet</CardTitle>
+          <CardTitle className="text-base">{t("settings.language")}</CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <p className="text-sm text-muted-foreground">{t("settings.languageDesc")}</p>
+          <div className="flex flex-wrap gap-2">
+            {(Object.keys(localeLabels) as Locale[]).map((code) => (
+              <Button
+                key={code}
+                type="button"
+                variant={locale === code ? "default" : "outline"}
+                className="rounded-full"
+                onClick={() => setLocale(code)}
+              >
+                {localeLabels[code]}
+              </Button>
+            ))}
+          </div>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base">{t("settings.walletCard")}</CardTitle>
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="flex items-center justify-between gap-4">
-            <span className="text-sm text-muted-foreground">Connected with</span>
+            <span className="text-sm text-muted-foreground">{t("settings.connectedWith")}</span>
             <span className="text-sm font-medium">{walletAddress ? walletName ?? "—" : "—"}</span>
           </div>
 
           <div className="flex items-center justify-between gap-4">
-            <span className="text-sm text-muted-foreground">Address</span>
+            <span className="text-sm text-muted-foreground">{t("settings.address")}</span>
             {walletAddress ? (
               <button
                 type="button"
@@ -165,23 +190,23 @@ export default function SettingsPage() {
           </div>
 
           <div className="flex items-center justify-between gap-4">
-            <span className="text-sm text-muted-foreground">Network</span>
+            <span className="text-sm text-muted-foreground">{t("settings.network")}</span>
             <span className="text-sm font-medium">{activeChain.name}</span>
           </div>
 
           <Button variant="outline" className="w-full" onClick={disconnectWallet}>
-            Disconnect wallet
+            {t("settings.disconnectWallet")}
           </Button>
         </CardContent>
       </Card>
 
       <Card>
         <CardHeader>
-          <CardTitle className="text-base">Stellar wallet</CardTitle>
+          <CardTitle className="text-base">{t("settings.stellarWalletCard")}</CardTitle>
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="flex items-center justify-between gap-4">
-            <span className="text-sm text-muted-foreground">Address</span>
+            <span className="text-sm text-muted-foreground">{t("settings.address")}</span>
             {stellarAddress ? (
               <button
                 type="button"
@@ -192,12 +217,12 @@ export default function SettingsPage() {
                 <Copy className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
             ) : (
-              <span className="text-sm">Not connected</span>
+              <span className="text-sm">{t("settings.notConnected")}</span>
             )}
           </div>
 
           <div className="flex items-center justify-between gap-4">
-            <span className="text-sm text-muted-foreground">Network</span>
+            <span className="text-sm text-muted-foreground">{t("settings.network")}</span>
             <span className="text-sm font-medium">{stellarNetwork.label}</span>
           </div>
 
@@ -205,11 +230,11 @@ export default function SettingsPage() {
 
           {stellarAddress ? (
             <Button variant="outline" className="w-full" onClick={disconnectStellar}>
-              Disconnect {stellarWalletName ?? "Stellar wallet"}
+              {t("settings.disconnectStellar", { name: stellarWalletName ?? "Stellar wallet" })}
             </Button>
           ) : (
             <Button variant="outline" className="w-full" onClick={connectWallet}>
-              Connect a Stellar wallet
+              {t("settings.connectStellar")}
             </Button>
           )}
         </CardContent>
@@ -217,6 +242,12 @@ export default function SettingsPage() {
 
       <Card>
         <CardHeader>
+          <CardTitle className="text-base">{t("settings.accountCard")}</CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <PendingServiceNote>
+            {t("settings.accountNote")}
+          </PendingServiceNote>
           <CardTitle className="text-base">Bank accounts</CardTitle>
         </CardHeader>
         <CardContent className="space-y-4">

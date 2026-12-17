@@ -6,6 +6,7 @@ import { Eye, EyeOff, Plus, Landmark, Copy, Check } from "lucide-react"
 import { useWallet } from "@/contexts/WalletContext"
 import { shortenAddress } from "@/lib/payment-uri"
 import { cn } from "@/lib/utils"
+import { useTranslations } from "@/components/I18nProvider"
 
 const HIDDEN_KEY = "engipay-hide-balance"
 
@@ -22,6 +23,9 @@ interface BalanceHeroProps {
  * price feed we have not wired yet, and an invented number on a payments app
  * is worse than no number.
  */
+export function BalanceHero() {
+  const { balances, isLoadingBalances, walletAddress } = useWallet()
+  const t = useTranslations()
 export function BalanceHero({ balances: propBalances, isLoading: propIsLoading }: BalanceHeroProps = {}) {
   const { balances: walletBalances, isLoadingBalances: walletIsLoading, walletAddress } = useWallet()
   const balances = propBalances ?? walletBalances
@@ -75,13 +79,13 @@ export function BalanceHero({ balances: propBalances, isLoading: propIsLoading }
       <div className="relative">
         <div className="mb-1 flex items-center justify-between gap-4">
           <h2 id="balance-heading" className="text-sm text-muted-foreground">
-            Available balance
+            {t("balance.availableBalance")}
           </h2>
           <button
             type="button"
             onClick={toggleHidden}
             aria-pressed={hidden}
-            aria-label={hidden ? "Show balance" : "Hide balance"}
+            aria-label={hidden ? t("balance.showBalance") : t("balance.hideBalance")}
             className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
           >
             {hidden ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
@@ -98,7 +102,7 @@ export function BalanceHero({ balances: propBalances, isLoading: propIsLoading }
             <span className="text-lg font-medium text-muted-foreground">{primary.symbol}</span>
           </p>
         ) : (
-          <p className="text-2xl font-semibold text-muted-foreground">Nothing here yet</p>
+          <p className="text-2xl font-semibold text-muted-foreground">{t("balance.nothingYet")}</p>
         )}
 
         {rest.length > 0 && (
@@ -128,7 +132,7 @@ export function BalanceHero({ balances: propBalances, isLoading: propIsLoading }
             ) : (
               <Copy className="h-3 w-3" aria-hidden="true" />
             )}
-            <span className="sr-only">Copy your wallet address</span>
+            <span className="sr-only">{t("balance.copyAddress")}</span>
           </button>
         )}
 
@@ -141,14 +145,14 @@ export function BalanceHero({ balances: propBalances, isLoading: propIsLoading }
             )}
           >
             <Plus className="h-4 w-4" aria-hidden="true" />
-            Add money
+            {t("balance.addMoney")}
           </Link>
           <Link
             href="/sell"
             className="flex flex-1 items-center justify-center gap-2 rounded-full border border-border px-6 py-3 font-semibold transition-colors hover:border-primary/50 hover:bg-accent"
           >
             <Landmark className="h-4 w-4" aria-hidden="true" />
-            Cash out
+            {t("balance.cashOut")}
           </Link>
         </div>
       </div>

@@ -7,6 +7,7 @@ import { Web3Provider } from "@/contexts/Web3Provider";
 import { WalletProvider } from "@/contexts/WalletContext";
 import { StellarWalletProvider } from "@/contexts/StellarWalletContext";
 import { Toaster } from "@/components/ui/toaster";
+import { I18nProvider } from "@/components/I18nProvider";
 import { UserOnboarding } from "@/components/onboarding/UserOnboarding";
 import { ThemeToggle } from "@/components/app/ThemeToggle";
 import { SITE_URL } from "@/lib/site";
@@ -47,17 +48,19 @@ export default function RootLayout({
           enableSystem
           disableTransitionOnChange
         >
-          <Web3Provider>
-            <StellarWalletProvider>
-              <WalletProvider>
-                {children}
-                <UserOnboarding />
-                <ThemeToggle />
-                <Toaster />
-                <Analytics />
-              </WalletProvider>
-            </StellarWalletProvider>
-          </Web3Provider>
+          <I18nProvider>
+            <Web3Provider>
+              <StellarWalletProvider>
+                <WalletProvider>
+                  {children}
+                  <UserOnboarding />
+                  <ThemeToggle />
+                  <Toaster />
+                  <Analytics />
+                </WalletProvider>
+              </StellarWalletProvider>
+            </Web3Provider>
+          </I18nProvider>
         </ThemeProvider>
       </body>
     </html>

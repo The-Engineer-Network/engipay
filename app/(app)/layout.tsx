@@ -7,6 +7,7 @@ import { BottomNav } from "@/components/app/BottomNav"
 import { ConnectWalletButton } from "@/components/wallet/ConnectWalletButton"
 import { AccountFrozenBanner } from "@/components/app/AccountFrozenBanner"
 import { useWallet } from "@/contexts/WalletContext"
+import { useTranslations } from "@/components/I18nProvider"
 import { Wallet } from "lucide-react"
 
 /**
@@ -16,6 +17,7 @@ import { Wallet } from "lucide-react"
  */
 export default function AppLayout({ children }: { children: ReactNode }) {
   const { isConnected, isConnecting } = useWallet()
+  const t = useTranslations()
   const [mounted, setMounted] = useState(false)
 
   // The wallet state is only known in the browser, so render nothing that
@@ -40,9 +42,9 @@ export default function AppLayout({ children }: { children: ReactNode }) {
               <Wallet className="h-5 w-5" aria-hidden="true" />
             </span>
             <div>
-              <h2 className="text-lg font-semibold">Connect your wallet</h2>
+              <h2 className="text-lg font-semibold">{t("common.connectWalletTitle")}</h2>
               <p className="mt-1.5 text-sm text-muted-foreground">
-                Connect a wallet to see your balances and start sending.
+                {t("common.connectWalletDesc")}
               </p>
             </div>
             <ConnectWalletButton />

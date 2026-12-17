@@ -4,6 +4,7 @@ import Link from "next/link"
 import { usePathname } from "next/navigation"
 import { Home, Receipt, Settings, Store } from "lucide-react"
 import { cn } from "@/lib/utils"
+import { useTranslations } from "@/components/I18nProvider"
 
 /**
  * Main navigation links across the application.
@@ -17,6 +18,13 @@ const LINKS = [
 
 export function AppNav() {
   const pathname = usePathname()
+  const t = useTranslations()
+
+  const LINKS = [
+    { href: "/dashboard", label: t("nav.home"), icon: Home },
+    { href: "/activity", label: t("nav.activity"), icon: Receipt },
+    { href: "/settings", label: t("nav.settings"), icon: Settings },
+  ] as const
 
   return (
     <nav

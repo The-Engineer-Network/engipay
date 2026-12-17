@@ -1,7 +1,10 @@
 "use client"
 
+"use client"
+
 import { Card, CardContent } from "@/components/ui/card"
 import type { Balance } from "@/types/dashboard"
+import { useTranslations } from "@/components/I18nProvider"
 
 interface AssetListProps {
   balances: Balance[]
@@ -13,6 +16,7 @@ interface AssetListProps {
  * price feed we have not wired yet, and a made-up number is worse than none.
  */
 export function AssetList({ balances, isLoading }: AssetListProps) {
+  const t = useTranslations()
   if (isLoading) {
     return (
       <div className="space-y-2">
@@ -28,7 +32,7 @@ export function AssetList({ balances, isLoading }: AssetListProps) {
       <Card>
         <CardContent className="p-6 text-center">
           <p className="text-sm text-muted-foreground">
-            No balance on this wallet yet. Buy with Naira, or receive from another wallet.
+            {t("assets.noBalance")}
           </p>
         </CardContent>
       </Card>
