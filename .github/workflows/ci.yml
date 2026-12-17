@@ -4,6 +4,9 @@ on:
   pull_request:
   push:
     branches: [main]
+  schedule:
+    # Run dependency scans weekly on Monday at 00:00 UTC
+    - cron: '0 0 * * 1'
 
 # Read-only token, no secrets. Pull requests from forks run exactly this, so
 # there is nothing here for a malicious pull request to steal.
@@ -85,6 +88,18 @@ jobs:
       - name: Tests
         run: cargo test --workspace --locked
 
+      - name: Install cargo-deny
+        run: cargo install --locked cargo-deny
+
+      - name: Check for vulnerable dependencies
+        run: cargo deny check advisories
+
+      - name: Check dependency licenses
+        run: cargo deny check licenses
+
+      - name: Check for banned dependencies
+        run: cargo deny check bans
+
   database:
     name: Ledger guarantees (Postgres)
     runs-on: ubuntu-latest
@@ -110,6 +125,9 @@ jobs:
 
       - name: Verify migrations are idempotent
         run: bash ./scripts/verify-migrations.sh
+
+      - name: Test migration upgrade from previous release
+        run: bash ./scripts/test-migration-upgrade.sh
 
       - name: Database refuses ledger corruption
         run: bash ./scripts/test-db-guarantees.sh
