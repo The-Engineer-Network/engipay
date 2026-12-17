@@ -10,6 +10,11 @@ import { useTranslations } from "@/components/I18nProvider"
 
 const HIDDEN_KEY = "engipay-hide-balance"
 
+interface BalanceHeroProps {
+  balances?: import("@/types/dashboard").Balance[]
+  isLoading?: boolean
+}
+
 /**
  * The first thing on the home screen: what you hold, and the two things people
  * most often want to do with it.
@@ -21,6 +26,10 @@ const HIDDEN_KEY = "engipay-hide-balance"
 export function BalanceHero() {
   const { balances, isLoadingBalances, walletAddress } = useWallet()
   const t = useTranslations()
+export function BalanceHero({ balances: propBalances, isLoading: propIsLoading }: BalanceHeroProps = {}) {
+  const { balances: walletBalances, isLoadingBalances: walletIsLoading, walletAddress } = useWallet()
+  const balances = propBalances ?? walletBalances
+  const isLoadingBalances = propIsLoading ?? walletIsLoading
   const [hidden, setHidden] = useState(false)
   const [copied, setCopied] = useState(false)
 
