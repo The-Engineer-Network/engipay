@@ -4,13 +4,7 @@ import Link from "next/link"
 import { usePathname } from "next/navigation"
 import { Home, Receipt, QrCode, Settings } from "lucide-react"
 import { cn } from "@/lib/utils"
-
-const LEFT = [
-  { href: "/dashboard", label: "Home", icon: Home },
-  { href: "/activity", label: "Activity", icon: Receipt },
-] as const
-
-const RIGHT = [{ href: "/settings", label: "Settings", icon: Settings }] as const
+import { useTranslations } from "@/components/I18nProvider"
 
 /**
  * Phone navigation. Scanning sits in the middle as a raised button because it
@@ -19,6 +13,14 @@ const RIGHT = [{ href: "/settings", label: "Settings", icon: Settings }] as cons
  */
 export function BottomNav() {
   const pathname = usePathname()
+  const t = useTranslations()
+
+  const LEFT = [
+    { href: "/dashboard", label: t("nav.home"), icon: Home },
+    { href: "/activity", label: t("nav.activity"), icon: Receipt },
+  ] as const
+
+  const RIGHT = [{ href: "/settings", label: t("nav.settings"), icon: Settings }] as const
 
   const item = (href: string, label: string, Icon: typeof Home) => {
     const active = pathname === href
@@ -49,7 +51,7 @@ export function BottomNav() {
 
         <Link
           href="/scan"
-          aria-label="Scan to pay"
+          aria-label={t("nav.scanToPay")}
           className="relative -mt-6 flex h-14 w-14 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground shadow-[0_10px_30px_-8px_hsl(var(--primary)/0.8)] transition-transform active:scale-95"
         >
           <QrCode className="h-6 w-6" aria-hidden="true" />

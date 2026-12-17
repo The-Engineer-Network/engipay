@@ -9,6 +9,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { useToast } from "@/hooks/use-toast"
 import { Loader } from "@/components/ui/loader"
+import { useTranslations } from "@/components/I18nProvider"
 import { ExternalLink, CheckCircle2, QrCode, ClipboardPaste } from "lucide-react"
 import { TRACKED_TOKENS, ERC20_ABI } from "@/lib/tokens"
 import { activeChain } from "@/lib/wagmi"
@@ -34,6 +35,7 @@ export function SendPayment({
   const { isConnected } = useAccount()
   const { balances } = useWallet()
   const { toast } = useToast()
+  const t = useTranslations()
 
   const [recipient, setRecipient] = useState(initialRecipient)
   const [amount, setAmount] = useState(initialAmount)
@@ -74,8 +76,8 @@ export function SendPayment({
       if (text) setRecipient(text.trim())
     } catch {
       toast({
-        title: "Could not read the clipboard",
-        description: "Paste the address manually instead.",
+        title: t("send.couldNotReadClipboardTitle"),
+        description: t("send.couldNotReadClipboardDesc"),
         variant: "destructive",
       })
     }
@@ -84,24 +86,24 @@ export function SendPayment({
   const handleSend = async () => {
     if (!isConnected) {
       toast({
-        title: "Wallet not connected",
-        description: "Connect your wallet to send a payment.",
+        title: t("send.walletNotConnectedTitle"),
+        description: t("send.walletNotConnectedDesc"),
         variant: "destructive",
       })
       return
     }
     if (!isAddress(recipient)) {
       toast({
-        title: "Invalid address",
-        description: "Enter a valid wallet address.",
+        title: t("send.invalidAddressTitle"),
+        description: t("send.invalidAddressDesc"),
         variant: "destructive",
       })
       return
     }
     if (!(Number(amount) > 0)) {
       toast({
-        title: "Invalid amount",
-        description: "Enter an amount greater than zero.",
+        title: t("send.invalidAmountTitle"),
+        description: t("send.invalidAmountDesc"),
         variant: "destructive",
       })
       return
@@ -117,7 +119,7 @@ export function SendPayment({
         })
       } else {
         const token = TRACKED_TOKENS.find((t) => t.address === asset)
-        if (!token) throw new Error("Unknown token selected.")
+        if (!token) throw new Error(t("send.unknownToken"))
         hash = await writeContractAsync({
           address: token.address,
           abi: ERC20_ABI,
@@ -128,8 +130,8 @@ export function SendPayment({
 
       setTxHash(hash)
       toast({
-        title: "Transaction submitted",
-        description: "Waiting for it to confirm on-chain.",
+        title: t("send.transactionSubmittedTitle"),
+        description: t("send.transactionSubmittedDesc"),
       })
     } catch (error: any) {
       // Wallets throw on user rejection; that is not an error worth alarming about.
@@ -137,10 +139,10 @@ export function SendPayment({
         error?.name === "UserRejectedRequestError" ||
         /user rejected|denied/i.test(error?.message ?? "")
       toast({
-        title: rejected ? "Transaction cancelled" : "Payment failed",
+        title: rejected ? t("send.transactionCancelled") : t("send.paymentFailed"),
         description: rejected
-          ? "You rejected the request in your wallet."
-          : error?.shortMessage || error?.message || "Something went wrong.",
+          ? t("send.transactionCancelledDesc")
+          : error?.shortMessage || error?.message || t("send.somethingWentWrong"),
         variant: "destructive",
       })
     }
@@ -152,9 +154,9 @@ export function SendPayment({
         <span className="pulse-ring mx-auto mb-5 flex h-14 w-14 items-center justify-center rounded-full bg-success/15 text-success">
           <CheckCircle2 className="h-7 w-7" aria-hidden="true" />
         </span>
-        <p className="text-lg font-semibold">Payment sent</p>
+        <p className="text-lg font-semibold">{t("send.paymentSent")}</p>
         <p className="mt-1.5 text-sm text-muted-foreground">
-          {amount} {selectedSymbol} arrived on {activeChain.name}.
+          {t("send.paymentSentDesc", { amount, symbol: selectedSymbol, chain: activeChain.name })}
         </p>
         {explorerUrl && (
           <a
@@ -163,7 +165,7 @@ export function SendPayment({
             rel="noopener noreferrer"
             className="mt-4 inline-flex items-center gap-1.5 text-sm text-primary hover:underline"
           >
-            View on explorer
+            {t("send.viewExplorer")}
             <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
           </a>
         )}
@@ -176,7 +178,7 @@ export function SendPayment({
             setAmount("")
           }}
         >
-          Send another
+          {t("send.sendAnother")}
         </Button>
       </div>
     )
@@ -186,7 +188,7 @@ export function SendPayment({
     <div className="glass-panel space-y-6 p-6">
       {/* Asset picker as pills: two taps fewer than a dropdown. */}
       <div className="space-y-2">
-        <Label>Asset</Label>
+        <Label>{t("send.asset")}</Label>
         <div className="flex flex-wrap gap-2">
           {[
             { value: NATIVE, symbol: activeChain.nativeCurrency.symbol, icon: "\u{1F537}" },
@@ -218,10 +220,10 @@ export function SendPayment({
       {/* Amount, shown large because it is the number people check twice. */}
       <div className="space-y-2">
         <div className="flex items-baseline justify-between gap-4">
-          <Label htmlFor="amount">Amount</Label>
+          <Label htmlFor="amount">{t("send.amount")}</Label>
           {heldBalance && (
             <span className="text-xs text-muted-foreground">
-              You have {heldBalance} {selectedSymbol}
+              {t("send.youHave", { balance: heldBalance, symbol: selectedSymbol })}
             </span>
           )}
         </div>
@@ -244,13 +246,13 @@ export function SendPayment({
         </div>
         <div className="h-px bg-border" />
         {!amountValid && (
-          <p className="text-sm text-destructive">Enter an amount greater than zero.</p>
+          <p className="text-sm text-destructive">{t("send.enterAmountGreater")}</p>
         )}
       </div>
 
       <div className="space-y-2">
         <div className="flex items-center justify-between gap-4">
-          <Label htmlFor="recipient">Send to</Label>
+          <Label htmlFor="recipient">{t("send.sendTo")}</Label>
           <div className="flex items-center gap-3">
             <button
               type="button"
@@ -258,14 +260,14 @@ export function SendPayment({
               className="flex items-center gap-1 text-xs text-primary hover:underline"
             >
               <ClipboardPaste className="h-3 w-3" aria-hidden="true" />
-              Paste
+              {t("common.paste")}
             </button>
             <Link
               href="/scan"
               className="flex items-center gap-1 text-xs text-primary hover:underline"
             >
               <QrCode className="h-3 w-3" aria-hidden="true" />
-              Scan
+              {t("common.scan")}
             </Link>
           </div>
         </div>
@@ -279,7 +281,7 @@ export function SendPayment({
           className="font-mono text-sm"
         />
         {!recipientValid && (
-          <p className="text-sm text-destructive">That is not a valid address.</p>
+          <p className="text-sm text-destructive">{t("send.invalidAddress")}</p>
         )}
       </div>
 
@@ -291,15 +293,15 @@ export function SendPayment({
         {isBusy ? (
           <>
             <Loader className="mr-2 h-4 w-4" />
-            {isConfirming ? "Confirming…" : "Check your wallet…"}
+            {isConfirming ? t("send.confirming") : t("send.checkingWallet")}
           </>
         ) : (
-          `Send ${selectedSymbol}`
+          t("send.sendButton", { symbol: selectedSymbol })
         )}
       </Button>
 
       <p className="text-center text-xs text-muted-foreground">
-        Sends on {activeChain.name}. On-chain transfers cannot be reversed, so check the address.
+        {t("send.sendsOn", { chain: activeChain.name })}
       </p>
     </div>
   )

@@ -13,40 +13,42 @@ import { BalanceHero } from "@/components/app/BalanceHero"
 import { AssetList } from "@/components/app/AssetList"
 import { Reveal } from "@/components/marketing/Reveal"
 import { useWallet } from "@/contexts/WalletContext"
+import { useTranslations } from "@/components/I18nProvider"
 
 /**
  * The four things people do between funding and cashing out. Adding money and
  * cashing out live on the balance card above, so they are not repeated here.
  */
-const ACTIONS = [
-  {
-    href: "/send",
-    label: "Send",
-    description: "To any wallet",
-    icon: ArrowUpRight,
-  },
-  {
-    href: "/receive",
-    label: "Receive",
-    description: "Show your code",
-    icon: ArrowDownLeft,
-  },
-  {
-    href: "/scan",
-    label: "Scan",
-    description: "Pay a code",
-    icon: QrCode,
-  },
-  {
-    href: "/convert",
-    label: "Convert",
-    description: "Swap tokens",
-    icon: ArrowLeftRight,
-  },
-] as const
-
 export default function HomePage() {
   const { balances, isLoadingBalances } = useWallet()
+  const t = useTranslations()
+
+  const ACTIONS = [
+    {
+      href: "/send",
+      label: t("dashboard.actions.send"),
+      description: t("dashboard.actions.sendDesc"),
+      icon: ArrowUpRight,
+    },
+    {
+      href: "/receive",
+      label: t("dashboard.actions.receive"),
+      description: t("dashboard.actions.receiveDesc"),
+      icon: ArrowDownLeft,
+    },
+    {
+      href: "/scan",
+      label: t("dashboard.actions.scan"),
+      description: t("dashboard.actions.scanDesc"),
+      icon: QrCode,
+    },
+    {
+      href: "/convert",
+      label: t("dashboard.actions.convert"),
+      description: t("dashboard.actions.convertDesc"),
+      icon: ArrowLeftRight,
+    },
+  ] as const
 
   return (
     <div className="mx-auto max-w-3xl space-y-8">
@@ -57,7 +59,7 @@ export default function HomePage() {
       <Reveal delay={60}>
         <section aria-labelledby="actions-heading">
           <h2 id="actions-heading" className="sr-only">
-            Quick actions
+            {t("dashboard.quickActions")}
           </h2>
 
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
@@ -83,7 +85,7 @@ export default function HomePage() {
       <Reveal delay={120}>
         <section aria-labelledby="assets-heading">
           <h2 id="assets-heading" className="mb-4 text-base font-semibold tracking-tight">
-            Your assets
+            {t("dashboard.assetsHeading")}
           </h2>
           <AssetList balances={balances} isLoading={isLoadingBalances} />
         </section>
@@ -93,13 +95,13 @@ export default function HomePage() {
         <section aria-labelledby="activity-heading">
           <div className="mb-4 flex items-center justify-between gap-4">
             <h2 id="activity-heading" className="text-base font-semibold tracking-tight">
-              Recent activity
+              {t("dashboard.recentActivity")}
             </h2>
             <Link
               href="/activity"
               className="flex items-center gap-1 text-sm text-primary transition-opacity hover:opacity-80"
             >
-              See all
+              {t("dashboard.seeAll")}
               <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
             </Link>
           </div>
@@ -108,9 +110,9 @@ export default function HomePage() {
             <span className="flex h-11 w-11 items-center justify-center rounded-full bg-muted text-muted-foreground">
               <Receipt className="h-5 w-5" aria-hidden="true" />
             </span>
-            <p className="text-sm font-medium">No activity yet</p>
+            <p className="text-sm font-medium">{t("dashboard.noActivity")}</p>
             <p className="max-w-xs text-xs leading-relaxed text-muted-foreground">
-              Payments, conversions and Naira transfers will appear here as you make them.
+              {t("dashboard.noActivityDesc")}
             </p>
           </div>
         </section>

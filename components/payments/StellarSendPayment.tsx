@@ -8,6 +8,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Loader } from "@/components/ui/loader"
 import { useToast } from "@/hooks/use-toast"
+import { useTranslations } from "@/components/I18nProvider"
 import { useStellarWallet } from "@/contexts/StellarWalletContext"
 import { useWallet } from "@/contexts/WalletContext"
 import {
@@ -38,6 +39,7 @@ export function StellarSendPayment({
   initialMemo,
 }: StellarSendPaymentProps) {
   const { toast } = useToast()
+  const t = useTranslations()
   const { connectWallet } = useWallet()
   const { isStellarConnected, balances, networkMismatch, sendStellarPayment, stellarWalletName } = useStellarWallet()
 
@@ -66,7 +68,7 @@ export function StellarSendPayment({
       const text = await navigator.clipboard.readText()
       if (text) setRecipient(text.trim())
     } catch {
-      toast({ title: "Could not read the clipboard", description: "Paste the address manually instead.", variant: "destructive" })
+      toast({ title: t("stellarSend.couldNotReadClipboardTitle"), description: t("stellarSend.couldNotReadClipboardDesc"), variant: "destructive" })
     }
   }
 
@@ -82,8 +84,8 @@ export function StellarSendPayment({
       setSent(result)
     } catch (error) {
       toast({
-        title: "Payment not sent",
-        description: error instanceof Error ? error.message : "Something went wrong.",
+        title: t("stellarSend.paymentNotSent"),
+        description: error instanceof Error ? error.message : t("stellarSend.somethingWentWrong"),
         variant: "destructive",
       })
     } finally {
@@ -94,13 +96,12 @@ export function StellarSendPayment({
   if (!isStellarConnected) {
     return (
       <div className="glass-panel flex flex-col items-center gap-4 p-8 text-center">
-        <p className="font-semibold">Connect a Stellar wallet</p>
+        <p className="font-semibold">{t("stellarSend.connectTitle")}</p>
         <p className="max-w-sm text-sm text-muted-foreground">
-          Sending XLM or USDC on Stellar is signed in your own wallet: the Freighter extension,
-          or Freighter mobile and LOBSTR on your phone. EngiPay never sees your key.
+          {t("stellarSend.connectDesc")}
         </p>
         <Button className="glow-button rounded-full" onClick={connectWallet}>
-          Connect a Stellar wallet
+          {t("stellarSend.connectButton")}
         </Button>
       </div>
     )
@@ -112,11 +113,9 @@ export function StellarSendPayment({
         <span className="pulse-ring mx-auto mb-5 flex h-14 w-14 items-center justify-center rounded-full bg-success/15 text-success">
           <CheckCircle2 className="h-7 w-7" aria-hidden="true" />
         </span>
-        <p className="text-lg font-semibold">Payment sent</p>
+        <p className="text-lg font-semibold">{t("stellarSend.paymentSent")}</p>
         <p className="mt-1.5 text-sm text-muted-foreground">
-          {amount} {asset} arrived on {stellarNetwork.label}
-          {sent.createsAccount ? ", and opened the recipient's Stellar account" : ""}. Stellar
-          payments are final in seconds.
+          {t("stellarSend.paymentSentDesc", { amount, asset, chain: stellarNetwork.label, opened: sent.createsAccount ? t("stellarSend.openedAccount") : "" })}
         </p>
         <a
           href={stellarTransactionUrl(sent.hash)}
@@ -124,7 +123,7 @@ export function StellarSendPayment({
           rel="noopener noreferrer"
           className="mt-4 inline-flex items-center gap-1.5 text-sm text-primary hover:underline"
         >
-          View on Stellar Expert
+          {t("stellarSend.viewOnStellarExpert")}
           <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
         </a>
         <Button
@@ -137,7 +136,7 @@ export function StellarSendPayment({
             setMemo("")
           }}
         >
-          Send another
+          {t("stellarSend.sendAnother")}
         </Button>
       </div>
     )
@@ -153,7 +152,7 @@ export function StellarSendPayment({
       )}
 
       <div className="space-y-2">
-        <Label>Asset</Label>
+        <Label>{t("stellarSend.asset")}</Label>
         <div className="flex flex-wrap gap-2">
           {ASSETS.map((option) => (
             <button
@@ -184,7 +183,7 @@ export function StellarSendPayment({
               onClick={() => setAmount(available)}
               className="text-xs text-muted-foreground transition-colors hover:text-foreground"
             >
-              {asset === "XLM" ? "Available" : "You have"} {available} {asset}
+              {asset === "XLM" ? t("stellarSend.available") : t("stellarSend.youHaveShort")} {available} {asset}
             </button>
           )}
         </div>
@@ -204,26 +203,26 @@ export function StellarSendPayment({
         </div>
         <div className="h-px bg-border" />
         {!amountValid && (
-          <p className="text-sm text-destructive">Enter an amount above zero, with at most 7 decimal places.</p>
+          <p className="text-sm text-destructive">{t("stellarSend.enterAmountStellar")}</p>
         )}
         {asset === "USDC" && balances?.funded && balances.usdc === null && (
           <p className="text-sm text-muted-foreground">
-            Your Stellar account has not added USDC yet, so it holds none. Add USDC in your Stellar wallet to receive it.
+            {t("stellarSend.usdcNotAdded")}
           </p>
         )}
       </div>
 
       <div className="space-y-2">
         <div className="flex items-center justify-between gap-4">
-          <Label htmlFor="stellar-recipient">Send to</Label>
+          <Label htmlFor="stellar-recipient">{t("stellarSend.sendTo")}</Label>
           <div className="flex items-center gap-3">
             <button type="button" onClick={pasteAddress} className="flex items-center gap-1 text-xs text-primary hover:underline">
               <ClipboardPaste className="h-3 w-3" aria-hidden="true" />
-              Paste
+              {t("common.paste")}
             </button>
             <Link href="/scan" className="flex items-center gap-1 text-xs text-primary hover:underline">
               <QrCode className="h-3 w-3" aria-hidden="true" />
-              Scan
+              {t("common.scan")}
             </Link>
           </div>
         </div>
@@ -238,17 +237,16 @@ export function StellarSendPayment({
         />
         {pastedSecret ? (
           <p className="text-sm text-destructive">
-            That is a Stellar secret key, not an address. Never share it. Anyone who has it can take
-            the funds, so move them to a new account.
+            {t("stellarSend.secretKeyWarning")}
           </p>
         ) : (
-          !recipientValid && <p className="text-sm text-destructive">That is not a valid Stellar address.</p>
+          !recipientValid && <p className="text-sm text-destructive">{t("stellarSend.invalidAddress")}</p>
         )}
       </div>
 
       <div className="space-y-2">
         <div className="flex items-center justify-between gap-4">
-          <Label htmlFor="stellar-memo">Memo (optional)</Label>
+          <Label htmlFor="stellar-memo">{t("stellarSend.memoLabel")}</Label>
           <div className="flex gap-1 rounded-full border border-border p-0.5 text-xs">
             {(["text", "id"] as const).map((type) => (
               <button
@@ -261,7 +259,7 @@ export function StellarSendPayment({
                   memoType === type ? "bg-primary/15 text-foreground" : "text-muted-foreground"
                 )}
               >
-                {type === "text" ? "Text" : "ID"}
+                {type === "text" ? t("stellarSend.memoText") : t("stellarSend.memoId")}
               </button>
             ))}
           </div>
@@ -270,15 +268,15 @@ export function StellarSendPayment({
           id="stellar-memo"
           value={memo}
           onChange={(event) => setMemo(event.target.value)}
-          placeholder={memoType === "id" ? "e.g. 1234567" : "e.g. invoice 42"}
+          placeholder={memoType === "id" ? t("stellarSend.memoPlaceholderId") : t("stellarSend.memoPlaceholderText")}
           aria-invalid={!memoValid}
         />
         <p className={cn("text-xs", memoValid ? "text-muted-foreground" : "text-destructive")}>
           {memoValid
-            ? "Exchanges often need a memo to credit you. Copy it exactly if they give you one."
+            ? t("stellarSend.memoHint")
             : memoType === "id"
-              ? "A memo ID is a whole number."
-              : "A text memo is at most 28 bytes."}
+              ? t("stellarSend.memoIdHint")
+              : t("stellarSend.memoTextHint")}
         </p>
       </div>
 
@@ -292,16 +290,15 @@ export function StellarSendPayment({
         {isSending ? (
           <>
             <Loader className="mr-2 h-4 w-4" />
-            Check {stellarWalletName ?? "your wallet"}…
+            {t("stellarSend.checkingWallet", { name: stellarWalletName ?? "your wallet" })}
           </>
         ) : (
-          `Send ${asset}`
+          t("stellarSend.sendButton", { asset })
         )}
       </Button>
 
       <p className="text-center text-xs text-muted-foreground">
-        Sends on {stellarNetwork.label}. Stellar payments settle in about five seconds and cannot be
-        reversed, so check the address and memo.
+        {t("stellarSend.sendsOn", { chain: stellarNetwork.label })}
       </p>
     </div>
   )

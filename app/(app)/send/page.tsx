@@ -11,12 +11,14 @@ import { activeChain } from "@/lib/wagmi"
 import { stellarNetwork } from "@/lib/stellar"
 import { cn } from "@/lib/utils"
 import { useWallet } from "@/contexts/WalletContext"
+import { useTranslations } from "@/components/I18nProvider"
 
 type Network = "base" | "stellar"
 
 function SendForm() {
   const params = useSearchParams()
   const { evmAddress, stellarAddress } = useWallet()
+  const t = useTranslations()
   // Open on the network the request names, else the one the user connected.
   const [network, setNetwork] = useState<Network>(
     params.get("network") === "stellar" || (!params.get("network") && !evmAddress && stellarAddress)
@@ -76,11 +78,12 @@ function SendForm() {
 }
 
 export default function SendPage() {
+  const t = useTranslations()
   return (
     <div className="mx-auto max-w-lg">
       <PageHeader
-        title="Send"
-        description="Send ETH or USDC on Base, or XLM or USDC on Stellar, to any wallet address."
+        title={t("send.title")}
+        description={t("send.description")}
       />
 
       <Suspense fallback={<div className="h-80 animate-pulse rounded-lg border border-border bg-card" />}>
@@ -91,7 +94,7 @@ export default function SendPage() {
         <CardContent className="flex items-start gap-3 p-4">
           <Bitcoin className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
           <p className="text-sm text-muted-foreground">
-            Bitcoin sending needs the chain service&apos;s Bitcoin client, which is not built yet.
+            {t("send.bitcoinNote")}
           </p>
         </CardContent>
       </Card>

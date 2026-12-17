@@ -23,6 +23,7 @@ import { activeChain } from "@/lib/wagmi"
 import { stellarNetwork } from "@/lib/stellar"
 import { STELLAR_AMOUNT, buildPaymentUri, shortenAddress } from "@/lib/payment-uri"
 import { cn } from "@/lib/utils"
+import { useTranslations } from "@/components/I18nProvider"
 
 const NATIVE = "native"
 
@@ -32,6 +33,7 @@ export default function ReceivePage() {
   const { evmAddress, stellarAddress, connectWallet } = useWallet()
   const { balances: stellarBalances } = useStellarWallet()
   const { toast } = useToast()
+  const t = useTranslations()
 
   const [network, setNetwork] = useState<Network>(!evmAddress && stellarAddress ? "stellar" : "base")
   const [amount, setAmount] = useState("")
@@ -96,19 +98,19 @@ export default function ReceivePage() {
   const copy = async (value: string, label: string) => {
     try {
       await navigator.clipboard.writeText(value)
-      toast({ title: `${label} copied` })
+      toast({ title: t("common.labelCopied", { label }) })
     } catch {
-      toast({ title: `Could not copy the ${label.toLowerCase()}`, variant: "destructive" })
+      toast({ title: t("common.couldNotCopyLabel", { label: label.toLowerCase() }), variant: "destructive" })
     }
   }
 
   const share = async () => {
     if (!navigator.share) {
-      copy(paymentUri, "Payment link")
+      copy(paymentUri, t("receive.copyLink"))
       return
     }
     try {
-      await navigator.share({ title: "EngiPay request", text: paymentUri })
+      await navigator.share({ title: t("receive.engipayRequest"), text: paymentUri })
     } catch {
       // The user dismissed the share sheet.
     }
@@ -119,8 +121,8 @@ export default function ReceivePage() {
   return (
     <div className="mx-auto max-w-lg">
       <PageHeader
-        title="Receive"
-        description="Show this code to get paid. Add an amount if you want to request a specific sum."
+        title={t("receive.title")}
+        description={t("receive.description")}
       />
 
       <Card>
@@ -155,16 +157,16 @@ export default function ReceivePage() {
               // eslint-disable-next-line @next/next/no-img-element
               <img
                 src={qrDataUrl}
-                alt="QR code containing your payment details"
+                alt={t("receive.qrAlt")}
                 className="h-[280px] w-[280px] rounded-lg bg-white p-2"
               />
             ) : (
               <div className="flex h-[280px] w-[280px] flex-col items-center justify-center gap-3 rounded-lg border border-dashed border-border p-6 text-center text-sm text-muted-foreground">
                 {network === "stellar"
-                  ? "Connect a Stellar wallet to show your Stellar code"
-                  : "Connect an EVM wallet to show your Base code"}
+                  ? t("receive.connectStellarToShow")
+                  : t("receive.connectBaseToShow")}
                 <Button size="sm" variant="outline" className="rounded-full" onClick={connectWallet}>
-                  Connect wallet
+                  {t("common.connectWallet")}
                 </Button>
               </div>
             )}
@@ -172,56 +174,48 @@ export default function ReceivePage() {
             {address && (
               <button
                 type="button"
-                onClick={() => copy(address, "Address")}
-                className="flex items-center gap-2 rounded-md px-2 py-1 font-mono text-sm text-muted-foreground transition-colors hover:text-foreground"
+                onClick={() => copy(address, t("receive.address"))}
+                className="flex items-center gap-2 rounded-md px-2 py-1 font-mono text-sm text-muted-foreground transition-colors hover:text-primary"
               >
-                {shortenAddress(address, 10, 8)}
+                {shortenAddress(address)}
                 <Copy className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
             )}
           </div>
 
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div className="space-y-2">
-              <Label htmlFor="receive-asset">Asset</Label>
-              <Select value={asset} onValueChange={setAsset}>
-                <SelectTrigger id="receive-asset">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {network === "base" ? (
-                    <>
-                      <SelectItem value={NATIVE}>{activeChain.nativeCurrency.symbol}</SelectItem>
-                      {TRACKED_TOKENS.map((t) => (
-                        <SelectItem key={t.address} value={t.address}>
-                          {t.symbol}
-                        </SelectItem>
-                      ))}
-                    </>
-                  ) : (
-                    <>
-                      <SelectItem value={NATIVE}>XLM</SelectItem>
-                      <SelectItem value="USDC">USDC</SelectItem>
-                    </>
-                  )}
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="space-y-2">
-              <Label htmlFor="receive-amount">Amount (optional)</Label>
-              <Input
-                id="receive-amount"
-                inputMode="decimal"
-                placeholder="0.00"
-                value={amount}
-                onChange={(event) => setAmount(event.target.value.trim())}
-                aria-invalid={!amountValid}
-              />
-              {!amountValid && (
-                <p className="text-xs text-destructive">Enter an amount greater than zero.</p>
-              )}
-            </div>
+          <div className="space-y-2">
+            <Label htmlFor="amount">{t("receive.amount")}</Label>
+            <Input
+              id="amount"
+              type="number"
+              inputMode="decimal"
+              min="0"
+              step="any"
+              value={amount}
+              onChange={(e) => setAmount(e.target.value)}
+              placeholder="0.00"
+            />
+            {asset !== NATIVE && (
+              <div className="space-y-2">
+                <Label>{t("receive.asset")}</Label>
+                <Select value={asset} onValueChange={setAsset}>
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value={NATIVE}>{activeChain.nativeCurrency.symbol}</SelectItem>
+                    {TRACKED_TOKENS.map((token) => (
+                      <SelectItem key={token.address} value={token.address}>
+                        {token.symbol}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            )}
+            {!amountValid && amount !== "" && (
+              <p className="text-xs text-destructive">{t("receive.amountError")}</p>
+            )}
           </div>
 
           <div className="flex gap-2">
@@ -229,33 +223,31 @@ export default function ReceivePage() {
               type="button"
               variant="outline"
               className="flex-1"
-              onClick={() => copy(paymentUri, "Payment link")}
+              onClick={() => copy(paymentUri, t("receive.copyLink"))}
               disabled={!paymentUri}
             >
               <Copy className="mr-2 h-4 w-4" aria-hidden="true" />
-              Copy link
+              {t("receive.copyLink")}
             </Button>
             <Button type="button" className="flex-1" onClick={share} disabled={!paymentUri}>
               <Share2 className="mr-2 h-4 w-4" aria-hidden="true" />
-              Share
+              {t("common.share")}
             </Button>
           </div>
 
           {network === "stellar" && stellarAddress && stellarBalances && !stellarBalances.funded && (
             <p className="rounded-lg border border-warning/40 bg-warning/10 p-3 text-xs">
-              This Stellar account is new. Its first payment must be at least 1 XLM, which opens it
-              on the network.
+              {t("receive.stellarNewAccount")}
             </p>
           )}
           {network === "stellar" && asset === "USDC" && stellarBalances?.funded && stellarBalances.usdc === null && (
             <p className="rounded-lg border border-warning/40 bg-warning/10 p-3 text-xs">
-              Add USDC in Freighter before sharing this code. Until then, USDC payments to you fail.
+              {t("receive.stellarNoUsdc")}
             </p>
           )}
 
           <p className="text-xs text-muted-foreground">
-            This code follows the standard payment format for {networkLabel}, so other wallets can
-            pay it too, not only EngiPay.
+            {t("receive.standardFormat", { network: networkLabel })}
           </p>
         </CardContent>
       </Card>
