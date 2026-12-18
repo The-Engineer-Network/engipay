@@ -80,6 +80,37 @@ docker compose run --rm toolbox cargo clippy --workspace --all-targets -- -D war
 docker compose run --rm toolbox cargo test --workspace
 ```
 
+#### Offline `sqlx` query cache
+
+CI builds the Rust workspace with `SQLX_OFFLINE=true`, so compile-time checked
+`sqlx::query!`, `sqlx::query_as!`, and `sqlx::query_scalar!` macros must have an
+up-to-date cache in `backend/.sqlx/`. Runtime queries (`sqlx::query`,
+`sqlx::query_as`, `sqlx::query_scalar`) do not use the cache.
+
+Whenever you add, remove, or edit a checked `sqlx::query*!` macro, regenerate
+`backend/.sqlx/` against a migrated Postgres database and commit the result:
+
+```bash
+cd backend
+export DATABASE_URL=postgres://engipay:ci-only-not-a-secret@localhost:5432/engipay
+
+# Apply migrations and refresh backend/.sqlx/
+sqlx migrate run --source migrations
+cargo sqlx prepare --workspace
+
+# Verify the cache matches the queries (same check CI runs)
+cargo sqlx prepare --check --workspace
+
+# Confirm the workspace checks cleanly without a database
+SQLX_OFFLINE=true cargo check --workspace --locked
+```
+
+If you do not have `sqlx-cli` installed:
+
+```bash
+cargo install sqlx-cli --no-default-features --features rustls,postgres --locked --version "^0.8"
+```
+
 ### 3. Database & Ledger Invariants (PostgreSQL)
 
 EngiPay's double-entry ledger is guarded by append-only database triggers. Validate the schema guarantees:

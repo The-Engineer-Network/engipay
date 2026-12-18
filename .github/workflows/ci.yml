@@ -188,6 +188,8 @@ jobs:
     runs-on: ubuntu-latest
     needs: scan-config
     timeout-minutes: 30
+    env:
+      SQLX_OFFLINE: "true"
     defaults:
       run:
         working-directory: backend
@@ -266,6 +268,19 @@ jobs:
 
       - name: Database refuses ledger corruption
         run: bash ./scripts/test-db-guarantees.sh
+
+      - name: Install sqlx-cli
+        run: |
+          if ! command -v cargo-sqlx >/dev/null 2>&1; then
+            cargo install sqlx-cli --no-default-features --features rustls,postgres --locked --version "^0.8"
+          fi
+
+      - name: Check sqlx offline query cache
+        run: |
+          sqlx migrate run --source migrations
+          cargo sqlx prepare --check --workspace
+        env:
+          DATABASE_URL: postgres://engipay:ci-only-not-a-secret@localhost:5432/engipay
 
       - name: Database-backed tests
         # --include-ignored runs the 50+ tests marked #[ignore = "requires DATABASE_URL"].
