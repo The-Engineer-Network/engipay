@@ -1,12 +1,14 @@
 "use client"
 
 import { PageHeader } from "@/components/app/PageHeader"
+import { PendingDeposits } from "@/components/app/PendingDeposits"
 import { Card, CardContent } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { TransactionDetailsSheet } from "@/components/app/TransactionDetailsSheet"
 import { ActivityFilters } from "@/components/app/ActivityFilters"
 import { useEngiPayTransactions } from "@/hooks/use-engipay-transactions"
 import type { EngiPayTransaction } from "@/hooks/use-engipay-transactions"
+import { usePendingDeposits } from "@/hooks/use-pending-deposits"
 import { ArrowUpRight, ArrowDownLeft, Receipt, Loader2, ExternalLink } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { useState, useEffect } from "react"
@@ -32,6 +34,7 @@ export default function ActivityPage() {
 
   const { transactions, isLoading, isLoadingMore, hasMore, loadMore, error } =
     useEngiPayTransactions({ limit: 15, filters: Object.keys(filters).length > 0 ? filters : undefined })
+  const { deposits: pendingDeposits } = usePendingDeposits()
 
   // Update URL when filters change
   useEffect(() => {
@@ -71,6 +74,8 @@ export default function ActivityPage() {
           {error}
         </div>
       )}
+
+      <PendingDeposits deposits={pendingDeposits} className="mb-6" />
 
       {isLoading ? (
         <div className="space-y-3">

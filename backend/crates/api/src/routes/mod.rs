@@ -20,6 +20,7 @@ pub mod openapi;
 pub mod payment_request_cancel;
 pub mod payment_request_paging;
 pub mod payment_requests;
+pub mod pending_deposits;
 pub mod quotes;
 pub mod receipts;
 pub mod requests;
@@ -48,6 +49,7 @@ pub fn v1() -> Router<AppState> {
         .merge(kyc::routes())
         .merge(me::routes())
         .merge(naira::routes())
+        .merge(pending_deposits::routes())
         .merge(transactions::routes())
         .merge(requests::routes())
         .merge(payment_requests::routes())

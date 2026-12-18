@@ -100,6 +100,14 @@ impl DepositCreditor {
         }
     }
 
+    /// Returns a reference to the underlying database pool.
+    ///
+    /// Used by the watch loop to write pending-deposit records directly
+    /// without duplicating the pool reference in `watch_chain`.
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
     /// Attempts to credit `deposit` to the ledger.
     ///
     /// Returns [`CreditOutcome`] describing what happened. Failures are
