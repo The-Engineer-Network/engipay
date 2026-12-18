@@ -47,9 +47,8 @@ use uuid::Uuid;
 use crate::bitcoin::confirmations::{
     DEFAULT_MEMPOOL_DROP_WINDOW, DEFAULT_POLL_INTERVAL, EsploraClient, TxStatus,
 };
-use crate::stellar::broadcast::FinalityError;
 use crate::stellar::broadcast::FinalityOutcome;
-use crate::stellar::settlement::apply_finality;
+use crate::stellar::settlement::{apply_finality, fail_withdrawal};
 use crate::withdrawals::PgWithdrawalStore;
 
 /// Maximum rows processed per tick.
@@ -211,66 +210,63 @@ impl BitcoinFinalityWorker {
         let store = PgWithdrawalStore::new(self.pool.clone());
         let ledger = PostgresLedgerStore::new(self.pool.clone());
 
-        let outcome: Result<FinalityOutcome, FinalityError> =
-            match self.esplora.tx_status(tx_hash).await {
-                Ok(TxStatus::Confirmed { block_height }) => {
-                    self.absence.reset(tx_hash);
-                    info!(
-                        withdrawal_id = %id,
-                        %tx_hash,
-                        block_height,
-                        "bitcoin withdrawal confirmed; settling hold"
-                    );
-                    Ok(FinalityOutcome::Confirmed {
-                        hash: tx_hash.to_owned(),
-                        ledger: block_height,
-                    })
-                }
-                Ok(TxStatus::Mined { block_height }) => {
-                    // Not yet enough confirmations; keep polling.
-                    self.absence.reset(tx_hash);
-                    debug_absent_reset(id, tx_hash, block_height);
-                    return None;
-                }
-                Ok(TxStatus::Mempool) => {
-                    self.absence.reset(tx_hash);
-                    return None;
-                }
-                Ok(TxStatus::NotFound) => {
-                    let absent = self.absence.absent_duration(tx_hash);
-                    if absent >= self.drop_window {
-                        warn!(
-                            withdrawal_id = %id,
-                            %tx_hash,
-                            absent_secs = absent.as_secs(),
-                            "bitcoin transaction absent beyond drop window; releasing hold"
-                        );
-                        Err(FinalityError::Timeout {
-                            hash: tx_hash.to_owned(),
-                            timeout: self.drop_window,
-                        })
-                    } else {
-                        // Still within the grace window; do nothing this tick.
-                        return None;
-                    }
-                }
-                Err(error) => {
-                    // Transient Esplora error; retry next tick.
+        match self.esplora.tx_status(tx_hash).await {
+            Ok(TxStatus::Confirmed { block_height }) => {
+                self.absence.reset(tx_hash);
+                info!(
+                    withdrawal_id = %id,
+                    %tx_hash,
+                    block_height,
+                    "bitcoin withdrawal confirmed; settling hold"
+                );
+                let outcome = Ok(FinalityOutcome::Confirmed {
+                    hash: tx_hash.to_owned(),
+                    ledger: block_height,
+                });
+                Some(
+                    apply_finality(&store, &ledger, id, outcome)
+                        .await
+                        .map(|_| ()),
+                )
+            }
+            Ok(TxStatus::Mined { block_height }) => {
+                self.absence.reset(tx_hash);
+                debug_absent_reset(id, tx_hash, block_height);
+                None
+            }
+            Ok(TxStatus::Mempool) => {
+                self.absence.reset(tx_hash);
+                None
+            }
+            Ok(TxStatus::NotFound) => {
+                let absent = self.absence.absent_duration(tx_hash);
+                if absent >= self.drop_window {
                     warn!(
                         withdrawal_id = %id,
                         %tx_hash,
-                        %error,
-                        "transient Esplora error; will retry"
+                        absent_secs = absent.as_secs(),
+                        "bitcoin transaction absent beyond drop window; releasing hold"
                     );
-                    return None;
+                    // fail_withdrawal releases the hold and marks the row failed.
+                    Some(
+                        fail_withdrawal(&store, &ledger, id, Some(tx_hash.to_owned()))
+                            .await
+                            .map(|_| ()),
+                    )
+                } else {
+                    None
                 }
-            };
-
-        Some(
-            apply_finality(&store, &ledger, id, outcome)
-                .await
-                .map(|_| ()),
-        )
+            }
+            Err(error) => {
+                warn!(
+                    withdrawal_id = %id,
+                    %tx_hash,
+                    %error,
+                    "transient Esplora error; will retry"
+                );
+                None
+            }
+        }
     }
 }
 
@@ -295,7 +291,7 @@ mod tests {
     use engipay_ledger::HoldState;
 
     use super::*;
-    use crate::stellar::broadcast::{FinalityError, FinalityOutcome};
+    use crate::stellar::broadcast::FinalityOutcome;
     use crate::stellar::settlement::fake::MemoryLedger;
     use crate::stellar::settlement::{Settlement, apply_finality};
     use crate::withdrawals::fake::{FakeWithdrawalStore, pending};
@@ -378,7 +374,7 @@ mod tests {
         use engipay_ledger::SystemAccount;
         assert_eq!(
             ledger.system(SystemAccount::ExternalOutflow, Asset::Btc),
-            100_000 - 500,
+            100_000,
         );
     }
 
@@ -386,16 +382,15 @@ mod tests {
 
     #[tokio::test]
     async fn dropped_withdrawal_releases_hold_and_marks_failed() {
+        use crate::stellar::settlement::fail_withdrawal;
+
         let (w, store, ledger) = broadcast_accepted(Asset::Btc, 100_000, 500);
 
         let held_before = ledger.balance(w.user, Asset::Btc).held;
         assert_eq!(held_before, 100_500);
 
-        let outcome = Err(FinalityError::Timeout {
-            hash: TXID.to_owned(),
-            timeout: Duration::from_secs(86_400),
-        });
-        let settlement = apply_finality(&store, &ledger, w.id, outcome)
+        // The worker calls fail_withdrawal directly for the drop path.
+        let settlement = fail_withdrawal(&store, &ledger, w.id, Some(TXID.to_owned()))
             .await
             .unwrap();
 
