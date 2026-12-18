@@ -133,7 +133,7 @@ impl DatabaseRouter {
 
     /// Execute a read query with automatic fallback to primary if replica is unavailable.
     #[instrument(skip(self, query_fn))]
-    pub async fn read_with_fallback<F, T>(&self, query_fn: F) -> Result<T, sqlx::Error>
+    pub async fn read_with_fallback<F, T>(&self, query_fn: F, is_money_operation: bool) -> Result<T, sqlx::Error>
     where
         F: FnOnce(&PgPool) -> impl Future<Output = Result<T, sqlx::Error>> + Send,
     {
