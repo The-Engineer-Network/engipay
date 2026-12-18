@@ -12,6 +12,10 @@ use engipay_api::{AppState, config::Config, router};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
+/// Expected number of paths in the OpenAPI spec (update intentionally when
+/// adding or removing documented paths).
+const EXPECTED_PATH_COUNT: usize = 33;
+
 /// Routes intentionally excluded from the OpenAPI spec (internal/metrics).
 const EXCLUDED_PREFIXES: &[&str] = &[
     "/live",
@@ -139,5 +143,30 @@ async fn adding_undocumented_route_fails_coverage_check() {
     assert!(
         undocumented.is_empty(),
         "openapi.json documents paths not listed in PUBLIC_ROUTES — add them or update EXCLUDED_PREFIXES: {undocumented:#?}"
+    );
+}
+
+#[tokio::test]
+async fn openapi_spec_path_count_matches_expected() {
+    let response = app()
+        .oneshot(
+            Request::builder()
+                .uri("/openapi.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let spec: serde_json::Value =
+        serde_json::from_slice(&bytes).expect("openapi.json must be valid JSON");
+    let paths = spec["paths"].as_object().expect("paths must be an object");
+
+    assert_eq!(
+        paths.len(),
+        EXPECTED_PATH_COUNT,
+        "openapi.json path count changed from {EXPECTED_PATH_COUNT} to {}",
+        paths.len()
     );
 }
