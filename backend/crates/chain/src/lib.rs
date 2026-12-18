@@ -9,8 +9,10 @@
 //! implemented ([`stellar`]); Base (via `alloy`) and Bitcoin (via `bdk`) come
 //! next.
 
+pub mod bitcoin;
 pub mod evm;
 pub mod stellar;
+pub mod workers;
 
 use std::pin::Pin;
 use std::sync::Arc;

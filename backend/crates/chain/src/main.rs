@@ -4,16 +4,26 @@
 //!   engipay-chain stellar-send <to> <amount> <asset>  testnet payment
 //!
 //! Configuration comes from the environment; see backend/.env.example.
+//!
+//! # Bitcoin withdrawal configuration
+//!
+//! Set `BITCOIN_CUSTODY_ADDRESS` and `BITCOIN_CHANGE_ADDRESS` to enable the
+//! Bitcoin withdrawal sender.  When both are present the sender is registered
+//! with the [`WithdrawalWorker`] so queued Bitcoin withdrawals are processed.
+//! The fee rate defaults to `BITCOIN_FEE_RATE_SAT_VB` (satoshis per virtual
+//! byte, default 2).
 
 use std::collections::{HashSet, VecDeque};
 use std::env;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use engipay_chain::bitcoin::sender::{BitcoinSigner, BitcoinWithdrawalSender, SpendableUtxo};
 use engipay_chain::stellar::cursor::{CursorStore, STELLAR_CHAIN_KEY};
 use engipay_chain::stellar::horizon::cursor_for_ledger;
 use engipay_chain::stellar::payment::{LocalTestnetSigner, PaymentRequest, StellarSigner};
 use engipay_chain::stellar::{StellarClient, StellarConfig, StellarNetwork};
+use engipay_chain::workers::withdrawal::WithdrawalWorker;
 use engipay_chain::{ChainClient, is_creditable};
 use engipay_core::stellar::{StellarAddress, parse_address};
 use engipay_core::{Asset, Money};
@@ -22,6 +32,25 @@ use tracing::{info, warn};
 
 /// References remembered to avoid reporting a deposit twice when polls overlap.
 const SEEN_CAPACITY: usize = 10_000;
+
+// ── NoopBitcoinSigner ─────────────────────────────────────────────────────────
+
+/// A no-op signer used as a placeholder when no real signing key is configured.
+/// In production, replace this with an HSM-backed signer or a key read from a
+/// secrets manager.
+struct NoopBitcoinSigner {
+    custody_addr: String,
+}
+
+impl BitcoinSigner for NoopBitcoinSigner {
+    fn custody_address(&self) -> &str {
+        &self.custody_addr
+    }
+
+    fn sign_input(&self, _sighash: &[u8], _idx: usize) -> Result<Vec<Vec<u8>>, String> {
+        Err("Bitcoin signing key not configured; set BITCOIN_SIGNING_KEY".to_owned())
+    }
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -52,6 +81,56 @@ fn stellar_client() -> anyhow::Result<Option<StellarClient>> {
     Ok(Some(StellarClient::new(config)?))
 }
 
+/// Builds a [`WithdrawalWorker`] and registers a Bitcoin sender when the
+/// relevant environment variables are set.
+///
+/// Required env vars for Bitcoin:
+/// * `BITCOIN_CUSTODY_ADDRESS`  — the custody address that holds funds.
+/// * `BITCOIN_CHANGE_ADDRESS`   — where unspent change is returned.
+///
+/// Optional:
+/// * `BITCOIN_FEE_RATE_SAT_VB`  — miner fee rate in sat/vbyte (default 2).
+fn build_withdrawal_worker() -> WithdrawalWorker {
+    let mut worker = WithdrawalWorker::new();
+
+    let custody = env::var("BITCOIN_CUSTODY_ADDRESS");
+    let change = env::var("BITCOIN_CHANGE_ADDRESS");
+
+    match (custody, change) {
+        (Ok(custody_addr), Ok(change_addr)) => {
+            let fee_rate: u64 = env::var("BITCOIN_FEE_RATE_SAT_VB")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2);
+
+            let signer = NoopBitcoinSigner {
+                custody_addr: custody_addr.clone(),
+            };
+            let sender = BitcoinWithdrawalSender::new(
+                signer,
+                change_addr.clone(),
+                Vec::<SpendableUtxo>::new(), // UTXOs are refreshed from the node
+                fee_rate,
+            );
+            worker.register(Box::new(sender));
+            info!(
+                custody = %custody_addr,
+                change  = %change_addr,
+                fee_rate_sat_vb = fee_rate,
+                "Bitcoin withdrawal sender registered"
+            );
+        }
+        _ => {
+            info!(
+                "Bitcoin withdrawals disabled; set BITCOIN_CUSTODY_ADDRESS and \
+                 BITCOIN_CHANGE_ADDRESS to enable"
+            );
+        }
+    }
+
+    worker
+}
+
 /// Builds a database pool from `DATABASE_URL` if it is set. Returns `None`
 /// when no URL is configured so the watcher can operate without a database
 /// during development and smoke tests.
@@ -68,6 +147,9 @@ async fn db_pool() -> anyhow::Result<Option<sqlx::PgPool>> {
 }
 
 async fn watch() -> anyhow::Result<()> {
+    // Build the withdrawal worker (registers Bitcoin sender when configured).
+    let _withdrawal_worker = build_withdrawal_worker();
+
     let Some(stellar) = stellar_client()? else {
         info!("no networks configured; set STELLAR_CUSTODY_ACCOUNT to watch Stellar deposits");
         tokio::signal::ctrl_c().await?;

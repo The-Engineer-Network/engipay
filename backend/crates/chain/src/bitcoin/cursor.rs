@@ -63,13 +63,10 @@ mod tests {
         assert_eq!(BITCOIN_CHAIN, "bitcoin");
     }
 
-    #[test]
-    fn negative_height_is_rejected() {
-        // Validation happens before any database access, so a pool is not
-        // required to exercise the guard.
-        let rt = tokio::runtime::Runtime::new().expect("runtime");
+    #[tokio::test]
+    async fn negative_height_is_rejected() {
         let pool = sqlx::PgPool::connect_lazy("postgres://localhost/unused").expect("lazy pool");
-        let result = rt.block_on(set_last_scanned_height(&pool, -1));
+        let result = set_last_scanned_height(&pool, -1).await;
         assert!(result.is_err());
     }
 }
