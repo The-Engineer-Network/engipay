@@ -408,3 +408,17 @@ export async function payPaymentRequest(
     body: JSON.stringify(req),
   })
 }
+
+/** POST /v1/withdrawals — submit a withdrawal with an Idempotency-Key. */
+export async function createWithdrawal(
+  req: WithdrawalRequest,
+  idempotencyKey: string
+): Promise<WithdrawalResponse> {
+  const result = await apiRequest<WithdrawalResponse>("/v1/withdrawals", {
+    method: "POST",
+    headers: { "Idempotency-Key": idempotencyKey },
+    body: JSON.stringify(req),
+  })
+  if (!result) throw new Error("API did not return a withdrawal response.")
+  return result
+}
