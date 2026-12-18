@@ -73,6 +73,36 @@ export interface StellarChallengeResponse {
   network_passphrase: string
 }
 
+export interface StellarVerifyRequest {
+  transaction: string
+  account: string
+}
+
+// ── Stellar SEP-10 auth (#799) ────────────────────────────────────────────────
+
+/** GET /v1/auth/stellar/challenge — fetch a SEP-10 challenge transaction to sign. */
+export async function requestStellarChallenge(
+  account: string
+): Promise<StellarChallengeResponse> {
+  const result = await apiPublicRequest<StellarChallengeResponse>(
+    `/v1/auth/stellar/challenge?account=${encodeURIComponent(account)}`
+  )
+  if (!result) throw new Error("API did not return a Stellar challenge.")
+  return result
+}
+
+/** POST /v1/auth/stellar/verify — exchange a signed SEP-10 challenge for a session token. */
+export async function verifyStellarChallenge(
+  req: StellarVerifyRequest
+): Promise<SessionResponse> {
+  const result = await apiPublicRequest<SessionResponse>("/v1/auth/stellar/verify", {
+    method: "POST",
+    body: JSON.stringify(req),
+  })
+  if (!result) throw new Error("API did not return a session.")
+  return result
+}
+
 export interface DepositAddress {
   address: string
   asset: string
