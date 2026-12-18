@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use engipay_chain::bitcoin::BitcoinCustodyClient;
 use engipay_chain::deposit_creditor::DepositCreditor;
 use engipay_chain::routes;
 use engipay_chain::routes::ChainHttpState;
@@ -152,6 +153,21 @@ fn stellar_client() -> anyhow::Result<Option<StellarClient>> {
         &custody,
     )?;
     Ok(Some(StellarClient::new(config)?))
+}
+
+/// Builds a [`BitcoinCustodyClient`] from `BITCOIN_ESPLORA_URL` and
+/// `BITCOIN_CUSTODY_ADDRESS` when both are set.  Returns `None` when either
+/// variable is absent so the watcher/reconciler starts without Bitcoin.
+fn bitcoin_custody_client() -> anyhow::Result<Option<BitcoinCustodyClient>> {
+    let (Ok(esplora_url), Ok(custody)) = (
+        env::var("BITCOIN_ESPLORA_URL"),
+        env::var("BITCOIN_CUSTODY_ADDRESS"),
+    ) else {
+        return Ok(None);
+    };
+    let client = BitcoinCustodyClient::new(esplora_url, vec![custody])
+        .context("could not build Bitcoin custody client for reconciliation")?;
+    Ok(Some(client))
 }
 
 /// Builds a database pool from `DATABASE_URL` if it is set. Returns `None`
@@ -319,7 +335,17 @@ async fn watch() -> anyhow::Result<()> {
         // Build a fresh StellarClient for the reconciler (StellarClient is not
         // Clone, and the deposit watcher needs its own to avoid shared state).
         if let Ok(Some(reconcile_stellar)) = stellar_client() {
-            let worker = ReconcileWorker::new(p.clone(), reconcile_stellar);
+            let mut worker = ReconcileWorker::new(p.clone(), reconcile_stellar);
+
+            // Attach a Bitcoin client when BITCOIN_ESPLORA_URL +
+            // BITCOIN_CUSTODY_ADDRESS are configured so BTC is reconciled.
+            // Only confirmed UTXOs are summed; unconfirmed outputs and
+            // in-flight withdrawals are excluded.
+            if let Ok(Some(reconcile_btc)) = bitcoin_custody_client() {
+                worker = worker.with_bitcoin(reconcile_btc);
+                info!("reconciliation worker: Bitcoin BTC included");
+            }
+
             let token = reconcile_shutdown.clone();
             tokio::spawn(async move {
                 worker.run(reconcile_interval, token).await;

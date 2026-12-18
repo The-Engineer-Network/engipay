@@ -18,6 +18,6 @@ pub use sender::{
 };
 pub use esplora::BitcoinEsploraClient;
 pub use utxo::{
-    ConfirmedTransaction, DetectedUtxo, ScriptPubKey, TxOutput, Txid, UtxoWatchError, UtxoWatcher,
-    sats_to_money,
+    BitcoinCustodyClient, ConfirmedTransaction, DetectedUtxo, ScriptPubKey, TxOutput, Txid,
+    UtxoWatchError, UtxoWatcher, sats_to_money,
 };
