@@ -19,4 +19,5 @@ pub use sender::{
 };
 pub use utxo::{
     ConfirmedTransaction, DetectedUtxo, ScriptPubKey, TxOutput, Txid, UtxoWatchError, UtxoWatcher,
+    sats_to_money,
 };

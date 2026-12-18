@@ -42,33 +42,63 @@ docker compose build toolbox
 docker compose run --rm toolbox cargo test
 ```
 
+#### Database migrations
+
+Migrations live in `backend/migrations/` and use sequential numbering. When adding a new migration:
+
+- **Rebase first**, then take the next free number after the latest migration in `main`.
+- **Never edit a merged migration.** Once a migration has landed in `main`, it is permanent. A change needs a new migration with a new number.
+- **Check for conflicts** before opening the pull request: if someone else merged a migration while you were working, rebase and renumber yours.
+
+### Git hooks (required)
+
+EngiPay's repository was compromised three times in 2026 through malicious code appended to build config files. The hooks in `scripts/hooks/` run the same checks as CI, locally, before you commit or push.
+
+Enable them with one command:
+
+```bash
+git config core.hooksPath scripts/hooks
+```
+
+This works on macOS, Linux and **Git Bash on Windows**. The hooks are plain POSIX shell and have no dependencies.
+
+What the hooks do:
+
+| Hook | When | What it blocks |
+| --- | --- | --- |
+| `pre-commit` | Before every commit | Lines > 1 000 chars in config files; JS obfuscation markers (`global.i =`, `_0x…`) |
+| `pre-push` | Before every push | Same checks across all commits in the push |
+| `post-merge` | After `git pull` or merge | Warns (does not block) if the merged code contains the same patterns |
+| `post-checkout` | After switching branches | Warns if the branch contains the same patterns |
+
+The hooks never run `npm install` or build steps, so they are safe to keep enabled permanently.
+
 ## 🌿 Branching & Pull Request Workflow
 
-### Development Branch: `drips`
-All active development happens on the **`drips`** branch. The `main` branch is reserved for stable production releases.
+### Development Branch: `main`
+`main` is the only long-lived branch. Fork the repository, branch from `main`, and open your pull request against `main`.
 
 ### How to Contribute
-1. **Fork or branch**:
+1. **Fork and branch**:
    ```bash
-   git checkout drips
-   git pull origin drips
+   git checkout main
+   git pull origin main
    git checkout -b feature/your-feature-name
    ```
 2. **Make your changes**: Write atomic commits using [Conventional Commits](https://www.conventionalcommits.org/). Every change MUST include tests.
 3. **Run local CI checks** (see [DEVELOPMENT.md](DEVELOPMENT.md)):
    - `npm run typecheck && npm test && npm run build`
    - `cd backend && cargo clippy && cargo test`
-4. **Open a Pull Request targeting `drips`**:
-   - Ensure the base branch is **`drips`**.
+4. **Open a Pull Request targeting `main`**:
+   - Ensure the base branch is **`main`**.
    - Your PR description MUST contain at least one line linking the issue:
      ```markdown
      closes #<issue number>
      ```
      *(e.g., `Closes #42`)*.
-5. **Automated Validation & Auto-Merge**:
-   - The repository's automated CI checks and PR governance workflows will validate your PR.
-   - If the PR targets `drips`, links an issue via `closes #<issue number>`, and passes all CI tests, it is automatically queued for squash auto-merge!
-   - If requirements are missed, a bot will comment with exact guidance on how to fix them.
+5. **Review**:
+   - CI must pass before a maintainer looks at the pull request.
+   - A maintainer reviews and merges it. Nothing is merged automatically.
 
 ## Before you open a pull request
 
@@ -88,6 +118,15 @@ docker compose run --rm toolbox cargo test --workspace
 ```
 
 Keep pull requests small and about one thing. Fill in the template, including how you tested. For anything that sends a transaction, say which testnet transaction you checked it with.
+
+## Pull request scope
+
+- **One issue per pull request.** If you are fixing two unrelated things, open two pull requests.
+- **Only touch files the issue names**, unless you discussed a different approach in the issue first. Expanding scope mid-review slows everything down.
+- **No drive-by refactors or formatting.** If the code around your change needs improvement, open a separate issue after this one lands.
+- **Found something else?** Open a new issue instead of fixing it in this pull request.
+
+These rules keep review fast and low-risk. A pull request that changes things outside its issue will be asked to split or will be closed.
 
 ## The rules that matter
 

@@ -567,7 +567,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64",
  "chrono",
+ "csv",
  "ed25519-dalek",
  "elliptic-curve",
  "engipay-core",
@@ -578,6 +580,7 @@ dependencies = [
  "jsonwebtoken",
  "k256",
  "rand 0.8.8",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
@@ -599,6 +602,8 @@ name = "engipay-chain"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
+ "chrono",
  "ed25519-dalek",
  "engipay-core",
  "futures-core",
@@ -607,6 +612,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "sha2",
  "sqlx",
  "stellar-strkey 0.0.18",
@@ -643,6 +649,7 @@ dependencies = [
  "chrono",
  "engipay-core",
  "serde",
+ "serde_json",
  "sqlx",
  "thiserror",
  "tokio",
