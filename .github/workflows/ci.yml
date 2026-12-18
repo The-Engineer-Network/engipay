@@ -153,6 +153,9 @@ jobs:
         run: npm run build
         env:
           NEXT_TELEMETRY_DISABLED: "1"
+          # Points API calls to the same origin as the test server so that
+          # Playwright's page.route() can intercept them in the EVM sign-in spec.
+          NEXT_PUBLIC_API_URL: "http://localhost:3100"
 
       - name: Install Chromium for browser tests
         run: npx playwright install --with-deps chromium
