@@ -9,10 +9,9 @@
 
 export {
   ApiRequestError,
+  ApiRequestError as ApiError,
   ACCOUNT_FROZEN_ERROR_CODE,
   ACCOUNT_FROZEN_EVENT,
-  readSessionToken,
-  writeSessionToken,
   clearSessionToken,
 } from "./api.ts"
 import {
@@ -21,7 +20,27 @@ import {
   apiRequest,
   apiPublicRequest,
   clearSessionToken,
+  readSessionToken as readRawSessionToken,
+  writeSessionToken as writeRawSessionToken,
 } from "./api.ts"
+
+/** The signed-in session token, or null when missing or malformed. */
+export function readSessionToken(): string | null {
+  const token = readRawSessionToken()
+  if (typeof token !== "string" || token.length === 0 || /\s/.test(token)) {
+    return null
+  }
+  return token
+}
+
+/** Keeps the session token after a successful sign-in, or clears it if blank/malformed. */
+export function writeSessionToken(token: string): void {
+  if (typeof token !== "string" || token.length === 0 || /\s/.test(token)) {
+    clearSessionToken()
+    return
+  }
+  writeRawSessionToken(token)
+}
 
 /** Returns true only for the API's account-frozen error. */
 export function isAccountFrozenError(error: unknown): error is ApiRequestError {
@@ -170,6 +189,15 @@ export interface PaymentRequestSummary {
   amount_paid: string
   amount_remaining: string
   created_at: string
+}
+
+// ── Authenticated endpoints ───────────────────────────────────────────────────
+
+/** GET /v1/me — the signed-in user's tag, tier and daily limit. */
+export async function getMe(): Promise<MeResponse> {
+  const result = await apiRequest<MeResponse>("/v1/me")
+  if (!result) throw new Error("API did not return account info.")
+  return result
 }
 
 // ── Balances & transactions (#671) ────────────────────────────────────────────
