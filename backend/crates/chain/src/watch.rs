@@ -25,13 +25,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
+use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
+use uuid::Uuid;
 
-use crate::deposit_creditor::DepositCreditor;
+use crate::deposit_creditor::{CreditOutcome, DepositCreditor};
 use crate::stellar::cursor::{CursorError, CursorStore, cursor_to_ledger};
 use crate::stellar::horizon::cursor_for_ledger;
-use crate::{ChainClient, is_creditable};
+use crate::{ChainClient, ObservedDeposit, is_creditable};
 
 /// References remembered per loop to drop deposits seen by two overlapping polls.
 const SEEN_CAPACITY: usize = 10_000;
@@ -113,6 +115,73 @@ pub struct ChainWatch {
     pub format: CursorFormat,
 }
 
+// ── Pending-deposit database helpers ─────────────────────────────────────────
+
+/// Upserts a row in `pending_deposits` for a deposit that is not yet
+/// creditable, recording its current confirmation count.  If the row already
+/// exists (the watcher polled this deposit before), only `confirmations` and
+/// `updated_at` are updated.
+///
+/// `user_id` is `None` when the address cannot yet be attributed to a user.
+pub async fn upsert_pending_deposit(
+    pool: &PgPool,
+    chain: &str,
+    deposit: &ObservedDeposit,
+    asset: &str,
+    required_confirmations: u32,
+    user_id: Option<Uuid>,
+) {
+    let result = sqlx::query(
+        r#"
+        INSERT INTO pending_deposits
+            (reference, chain, asset, amount_minor, address,
+             user_id, confirmations, required_confirmations,
+             first_seen_at, updated_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), now())
+        ON CONFLICT (chain, reference) DO UPDATE
+            SET confirmations = EXCLUDED.confirmations,
+                updated_at    = now()
+        "#,
+    )
+    .bind(&deposit.reference)
+    .bind(chain)
+    .bind(asset)
+    .bind(deposit.money.minor.to_string())
+    .bind(&deposit.address)
+    .bind(user_id)
+    .bind(deposit.confirmations as i32)
+    .bind(required_confirmations as i32)
+    .execute(pool)
+    .await;
+
+    if let Err(err) = result {
+        warn!(
+            chain,
+            reference = %deposit.reference,
+            %err,
+            "could not upsert pending deposit"
+        );
+    }
+}
+
+/// Removes a row from `pending_deposits` once the deposit has been credited
+/// (or permanently discarded).  A missing row is not an error.
+pub async fn remove_pending_deposit(pool: &PgPool, chain: &str, reference: &str) {
+    let result = sqlx::query(
+        "DELETE FROM pending_deposits WHERE chain = $1 AND reference = $2",
+    )
+    .bind(chain)
+    .bind(reference)
+    .execute(pool)
+    .await;
+
+    if let Err(err) = result {
+        warn!(chain, reference, %err, "could not remove pending deposit");
+    }
+}
+
+// ── Watch loop ────────────────────────────────────────────────────────────────
+
 /// Polls `client` until `shutdown` is cancelled: one loop per configured
 /// network, spawned from `watch()` in the binary.
 ///
@@ -189,7 +258,34 @@ where
         };
 
         for deposit in deposits {
-            if !is_creditable(&*client, &deposit) || seen.contains(&deposit.reference) {
+            if seen.contains(&deposit.reference) {
+                continue;
+            }
+
+            // Determine the asset symbol from the deposit's money.
+            let asset_str = deposit.money.asset.symbol();
+
+            // Record or update this deposit in pending_deposits so the UI can
+            // show confirmation progress before it is credited.
+            if let Some(pool) = creditor.as_ref().map(|c| c.pool()) {
+                // Resolve user_id best-effort; None is fine — the row is still
+                // visible to operators and will be attributed if/when the
+                // deposit is later credited.
+                upsert_pending_deposit(
+                    pool,
+                    cfg.chain_key,
+                    &deposit,
+                    &asset_str,
+                    client.required_confirmations(),
+                    None,
+                )
+                .await;
+            }
+
+            if !is_creditable(&*client, &deposit) {
+                // Not enough confirmations yet — keep the pending row and
+                // continue.  Do not add to `seen` so the next poll re-checks
+                // confirmations.
                 continue;
             }
 
@@ -205,10 +301,20 @@ where
 
             match &creditor {
                 Some(c) => {
-                    // Credit the deposit. The creditor handles DLQ routing for
-                    // unresolvable addresses and ledger errors; it never panics
-                    // or returns an error that would crash this loop.
-                    c.process(deposit).await;
+                    let outcome = c.process(deposit.clone()).await;
+                    // Remove from pending once credited or permanently failed.
+                    // Leave it if the DLQ routed it — an operator may reprocess it.
+                    match outcome {
+                        CreditOutcome::Credited | CreditOutcome::Replayed => {
+                            remove_pending_deposit(
+                                c.pool(),
+                                cfg.chain_key,
+                                &deposit.reference,
+                            )
+                            .await;
+                        }
+                        CreditOutcome::Dlq(_) => {}
+                    }
                 }
                 None => {
                     // No database: log what would have been credited.

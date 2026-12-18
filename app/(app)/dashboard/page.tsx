@@ -16,11 +16,13 @@ import {
 } from "lucide-react"
 import { BalanceHero } from "@/components/app/BalanceHero"
 import { AssetList } from "@/components/app/AssetList"
+import { PendingDeposits } from "@/components/app/PendingDeposits"
 import { Reveal } from "@/components/marketing/Reveal"
 import { useWallet } from "@/contexts/WalletContext"
 import { useSession } from "@/contexts/SessionContext"
 import { useEngiPayBalances } from "@/hooks/use-engipay-balances"
 import { useEngiPayTransactions } from "@/hooks/use-engipay-transactions"
+import { usePendingDeposits } from "@/hooks/use-pending-deposits"
 import type { Balance } from "@/types/dashboard"
 import { cn } from "@/lib/utils"
 
@@ -68,6 +70,7 @@ export default function HomePage() {
   const { balances: walletBalances, isLoadingBalances: isLoadingWallet } = useWallet()
   const { balances: engipayBalances, isLoading: isLoadingEngiPay } = useEngiPayBalances()
   const { transactions, isLoading: isLoadingTx } = useEngiPayTransactions({ maxItems: 5 })
+  const { deposits: pendingDeposits } = usePendingDeposits()
   const { signedIn: hasToken } = useSession()
 
   const [source, setSource] = useState<BalanceSource>(hasToken ? "custodial" : "wallet")
@@ -155,34 +158,6 @@ export default function HomePage() {
               </Link>
             ))}
           </div>
-
-          <div className="mt-3">
-            <Link
-              href="/pos"
-              className="lift-card shine glass-panel group flex items-center justify-between gap-4 p-4 border border-primary/25 bg-primary/5 hover:border-primary/50 transition-all"
-            >
-              <div className="flex items-center gap-3">
-                <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-primary text-primary-foreground shadow">
-                  <Store className="h-5 w-5" />
-                </span>
-                <div>
-                  <span className="flex items-center gap-2 text-sm font-bold text-foreground">
-                    Shop POS Counter
-                    <span className="rounded-full bg-primary/20 px-2 py-0.5 text-[10px] font-semibold text-primary">
-                      NEW
-                    </span>
-                  </span>
-                  <span className="block text-xs text-muted-foreground">
-                    Real-time QR checkout with instant testnet settlement
-                  </span>
-                </div>
-              </div>
-              <span className="flex items-center gap-1 text-xs font-semibold text-primary group-hover:translate-x-0.5 transition-transform">
-                Launch Terminal
-                <ArrowRight className="h-4 w-4" />
-              </span>
-            </Link>
-          </div>
         </section>
       </Reveal>
 
@@ -203,6 +178,12 @@ export default function HomePage() {
       </Reveal>
 
       <Reveal delay={180}>
+        {pendingDeposits.length > 0 && (
+          <PendingDeposits deposits={pendingDeposits} compact className="mb-6" />
+        )}
+      </Reveal>
+
+      <Reveal delay={200}>
         <section aria-labelledby="activity-heading">
           <div className="mb-4 flex items-center justify-between gap-4">
             <h2 id="activity-heading" className="text-base font-semibold tracking-tight">
@@ -210,6 +191,85 @@ export default function HomePage() {
             </h2>
             <Link
               href="/activity"
-              className="flex items-center gap-1 text-sm
+              className="flex items-center gap-1 text-sm text-primary transition-opacity hover:opacity-80"
+            >
+              See all
+              <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+            </Link>
+          </div>
 
-/* … truncated 3358 chars — edit only what you need near the top … */
+          {isLoadingTx ? (
+            <div className="space-y-2">
+              {[0, 1].map((i) => (
+                <div key={i} className="h-16 animate-pulse rounded-lg border border-border bg-card" />
+              ))}
+            </div>
+          ) : transactions.length > 0 ? (
+            <ul className="space-y-2">
+              {transactions.map((tx) => (
+                <li
+                  key={tx.id}
+                  className="lift-card glass-panel flex items-center justify-between p-4"
+                >
+                  <div className="flex items-center gap-3">
+                    <span
+                      className={cn(
+                        "flex h-9 w-9 items-center justify-center rounded-full text-sm",
+                        tx.direction === "credit"
+                          ? "bg-success/15 text-success"
+                          : "bg-muted text-muted-foreground"
+                      )}
+                    >
+                      {tx.direction === "credit" ? (
+                        <ArrowDownLeft className="h-4 w-4" />
+                      ) : (
+                        <ArrowUpRight className="h-4 w-4" />
+                      )}
+                    </span>
+                    <div>
+                      <span className="block text-sm font-medium capitalize">
+                        {tx.description ?? tx.type}
+                      </span>
+                      <span className="block text-xs text-muted-foreground">
+                        {new Date(tx.created_at).toLocaleDateString(undefined, {
+                          month: "short",
+                          day: "numeric",
+                          hour: "2-digit",
+                          minute: "2-digit",
+                        })}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="text-right">
+                    <span
+                      className={cn(
+                        "block font-semibold tabular-nums",
+                        tx.direction === "credit" ? "text-success" : ""
+                      )}
+                    >
+                      {tx.direction === "credit" ? "+" : "-"}
+                      {tx.amount} {tx.asset}
+                    </span>
+                    <span className="block text-[11px] capitalize text-muted-foreground">
+                      {tx.status}
+                    </span>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <div className="glass-panel flex flex-col items-center gap-3 p-10 text-center">
+              <span className="flex h-11 w-11 items-center justify-center rounded-full bg-muted text-muted-foreground">
+                <Receipt className="h-5 w-5" aria-hidden="true" />
+              </span>
+              <p className="text-sm font-medium">No activity yet</p>
+              <p className="max-w-xs text-xs leading-relaxed text-muted-foreground">
+                Payments, conversions and Naira transfers will appear here as you make them.
+              </p>
+            </div>
+          )}
+        </section>
+      </Reveal>
+    </div>
+  )
+}
