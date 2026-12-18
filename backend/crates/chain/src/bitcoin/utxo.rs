@@ -24,8 +24,10 @@
 //! type-safe, and tested.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use engipay_core::{Asset, Money};
+use serde::Deserialize;
 
 /// A Bitcoin transaction hash (32 bytes, big-endian display order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -231,6 +233,217 @@ impl UtxoWatcher {
             detected.extend(self.inspect_transaction(tx)?);
         }
         Ok(detected)
+    }
+}
+
+/// Fetches confirmed UTXOs for one or more Bitcoin custody addresses via the
+/// Esplora HTTP API (`GET /address/{addr}/utxo`).
+///
+/// Only outputs where `status.confirmed == true` are summed. Unconfirmed
+/// (mempool) outputs are deliberately excluded: they are not final and may
+/// never confirm. In-flight withdrawals that have been broadcast but not yet
+/// confirmed also stay out for the same reason — the reconciler compares
+/// what is *settled on-chain* against the ledger liability, so a temporarily
+/// lower on-chain total during a pending withdrawal is expected and not a
+/// shortfall.
+///
+/// An unreachable or error-returning Esplora endpoint propagates as
+/// [`crate::ChainError::Unavailable`] so the reconciliation worker can mark
+/// the run as failed rather than recording a spurious zero balance.
+#[derive(Debug, Clone)]
+pub struct BitcoinCustodyClient {
+    esplora_url: String,
+    http: reqwest::Client,
+    /// Custody / hot-wallet addresses whose UTXOs are summed.
+    addresses: Vec<String>,
+}
+
+/// One entry from `GET /address/{addr}/utxo`.
+#[derive(Debug, Deserialize)]
+struct EsploraUtxo {
+    value: u64,
+    status: EsploraStatus,
+}
+
+#[derive(Debug, Deserialize)]
+struct EsploraStatus {
+    confirmed: bool,
+}
+
+impl BitcoinCustodyClient {
+    /// Creates a new client.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ChainError::Config`] when `esplora_url` is empty or
+    /// `addresses` is empty.
+    pub fn new(
+        esplora_url: impl Into<String>,
+        addresses: Vec<String>,
+    ) -> Result<Self, crate::ChainError> {
+        let url = esplora_url.into();
+        if url.trim().is_empty() {
+            return Err(crate::ChainError::Config(
+                "BITCOIN_ESPLORA_URL must not be empty".to_owned(),
+            ));
+        }
+        if addresses.is_empty() {
+            return Err(crate::ChainError::Config(
+                "at least one Bitcoin custody address is required for reconciliation".to_owned(),
+            ));
+        }
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .user_agent(concat!("engipay-chain/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| crate::ChainError::Unavailable(e.to_string()))?;
+        Ok(Self {
+            esplora_url: url.trim_end_matches('/').to_owned(),
+            http,
+            addresses,
+        })
+    }
+
+    /// Sums all confirmed UTXO values across every configured address and
+    /// returns a single `(Asset::Btc, total_sats_as_i128)` pair.
+    ///
+    /// Unconfirmed outputs are ignored — they may never confirm. In-flight
+    /// withdrawal transactions that have been broadcast but not yet mined are
+    /// also excluded for the same reason: the reconciler measures settled
+    /// on-chain value only, so a pending withdrawal temporarily making the
+    /// on-chain total lower than the ledger liability is expected and correct.
+    ///
+    /// A network or HTTP error returns [`crate::ChainError::Unavailable`]
+    /// immediately so the caller records a failed run rather than a zero
+    /// balance.
+    pub async fn confirmed_btc_balance(&self) -> Result<i128, crate::ChainError> {
+        let mut total: i128 = 0;
+        for addr in &self.addresses {
+            let url = format!("{}/address/{addr}/utxo", self.esplora_url);
+            let response = self
+                .http
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| crate::ChainError::Unavailable(e.to_string()))?;
+
+            if !response.status().is_success() {
+                return Err(crate::ChainError::Unavailable(format!(
+                    "Esplora returned {} for address {addr}",
+                    response.status()
+                )));
+            }
+
+            let utxos: Vec<EsploraUtxo> = response.json().await.map_err(|e| {
+                crate::ChainError::Unavailable(format!(
+                    "could not parse Esplora UTXO response for {addr}: {e}"
+                ))
+            })?;
+
+            for utxo in utxos {
+                // Only count outputs that are confirmed on-chain.
+                // Unconfirmed outputs (mempool) and in-flight withdrawals
+                // that have been broadcast but not yet mined are excluded:
+                // the reconciler compares settled on-chain value only.
+                if !utxo.status.confirmed {
+                    continue;
+                }
+                total = total.checked_add(utxo.value as i128).ok_or_else(|| {
+                    crate::ChainError::Unavailable(
+                        "BTC confirmed balance overflow".to_owned(),
+                    )
+                })?;
+            }
+        }
+        Ok(total)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod bitcoin_custody_client_tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn mount_utxos(server: &MockServer, addr: &str, body: serde_json::Value) {
+        Mock::given(method("GET"))
+            .and(path(format!("/address/{addr}/utxo")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+
+    async fn mount_utxo_error(server: &MockServer, addr: &str) {
+        Mock::given(method("GET"))
+            .and(path(format!("/address/{addr}/utxo")))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(server)
+            .await;
+    }
+
+    fn client(server: &MockServer, addr: &str) -> BitcoinCustodyClient {
+        BitcoinCustodyClient::new(server.uri(), vec![addr.to_owned()]).unwrap()
+    }
+
+    /// Confirmed UTXOs are summed; unconfirmed are ignored.
+    #[tokio::test]
+    async fn sums_only_confirmed_utxos() {
+        let server = MockServer::start().await;
+        let addr = "bc1qcustody0000000000000000000000000000001";
+        mount_utxos(
+            &server,
+            addr,
+            serde_json::json!([
+                { "value": 100_000_000, "status": { "confirmed": true } },
+                { "value":  50_000_000, "status": { "confirmed": true } },
+                { "value":  20_000_000, "status": { "confirmed": false } }
+            ]),
+        )
+        .await;
+        let c = client(&server, addr);
+        let total = c.confirmed_btc_balance().await.unwrap();
+        assert_eq!(total, 150_000_000, "unconfirmed output must be excluded");
+    }
+
+    /// An HTTP error from Esplora must propagate as Unavailable, not zero.
+    #[tokio::test]
+    async fn esplora_error_is_unavailable_not_zero() {
+        let server = MockServer::start().await;
+        let addr = "bc1qcustody0000000000000000000000000000002";
+        mount_utxo_error(&server, addr).await;
+        let c = client(&server, addr);
+        let result = c.confirmed_btc_balance().await;
+        assert!(
+            result.is_err(),
+            "a failed Esplora call must be an error, not zero"
+        );
+    }
+
+    /// No UTXOs at all (empty array) means zero balance — that is a valid
+    /// on-chain state (all outputs spent), not an error.
+    #[tokio::test]
+    async fn empty_utxo_list_is_zero_balance() {
+        let server = MockServer::start().await;
+        let addr = "bc1qcustody0000000000000000000000000000003";
+        mount_utxos(&server, addr, serde_json::json!([])).await;
+        let c = client(&server, addr);
+        let total = c.confirmed_btc_balance().await.unwrap();
+        assert_eq!(total, 0);
+    }
+
+    /// Rejects an empty Esplora URL at construction time.
+    #[test]
+    fn empty_url_is_config_error() {
+        let result = BitcoinCustodyClient::new("", vec!["bc1q...".to_owned()]);
+        assert!(matches!(result, Err(crate::ChainError::Config(_))));
+    }
+
+    /// Rejects an empty address list at construction time.
+    #[test]
+    fn empty_address_list_is_config_error() {
+        let result = BitcoinCustodyClient::new("http://localhost", vec![]);
+        assert!(matches!(result, Err(crate::ChainError::Config(_))));
     }
 }
 
