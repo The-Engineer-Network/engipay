@@ -1,30 +1,16 @@
 "use client"
 
 import { useCallback, useEffect, useState } from "react"
+import { apiClient } from "@/lib/api-client"
+import {
+  hasMoreAfterFirstPage,
+  hasMoreAfterNextPage,
+  mergeTransactionItems,
+  type EngiPayTransaction,
+  type TransactionPage,
+} from "@/lib/engipay-pagination"
 
-/** One transaction entry from GET /v1/transactions. */
-export interface EngiPayTransaction {
-  id: string
-  /** e.g. "transfer", "deposit", "withdrawal", "conversion" */
-  type: string
-  /** "credit" = money came in, "debit" = money went out */
-  direction: "credit" | "debit"
-  amount: string
-  asset: string
-  /** ISO-8601 timestamp */
-  created_at: string
-  status: "completed" | "pending" | "failed"
-  /** Present when the transaction was settled on-chain. */
-  tx_hash?: string
-  /** Human-readable counterpart label, e.g. "@alice" or "Bank withdrawal" */
-  description?: string
-}
-
-interface TransactionPage {
-  items: EngiPayTransaction[]
-  /** Pass as `cursor` param in the next request to get the next page. */
-  next_cursor: string | null
-}
+export type { EngiPayTransaction } from "@/lib/engipay-pagination"
 
 interface UseEngiPayTransactionsResult {
   transactions: EngiPayTransaction[]
@@ -36,19 +22,28 @@ interface UseEngiPayTransactionsResult {
   refetch: () => void
 }
 
+interface TransactionFilters {
+  kind?: string
+  startDate?: string
+  endDate?: string
+}
+
 /**
  * Fetches the authenticated user's transaction history from the EngiPay
  * backend (GET /v1/transactions) with cursor-based pagination.
  *
  * `limit` controls how many items are fetched per page.
  * Pass `maxItems` to cap the list (useful for the dashboard preview).
+ * Pass `filters` to filter by kind and date range.
  */
 export function useEngiPayTransactions(options?: {
   limit?: number
   maxItems?: number
+  filters?: TransactionFilters
 }): UseEngiPayTransactionsResult {
   const limit = options?.limit ?? 20
   const maxItems = options?.maxItems
+  const filters = options?.filters
 
   const [transactions, setTransactions] = useState<EngiPayTransaction[]>([])
   const [cursor, setCursor] = useState<string | null>(null)
@@ -77,22 +72,14 @@ export function useEngiPayTransactions(options?: {
     setIsLoading(true)
     setError(null)
 
-    const params = new URLSearchParams({ limit: String(limit) })
-    fetch(`/api/v1/transactions?${params}`, {
-      headers: { Authorization: `Bearer ${token}` },
-    })
-      .then(async (res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`)
-        return res.json() as Promise<TransactionPage>
-      })
-      .then((page) => {
+    apiClient
+      .getTransactions({ limit, filters }, token)
+      .then((page: TransactionPage) => {
         if (cancelled) return
-        const items = maxItems ? page.items.slice(0, maxItems) : page.items
+        const items = mergeTransactionItems([], page.items, maxItems)
         setTransactions(items)
         setCursor(page.next_cursor)
-        setHasMore(
-          page.next_cursor !== null && (!maxItems || items.length < maxItems)
-        )
+        setHasMore(hasMoreAfterFirstPage(page, maxItems))
         setIsLoading(false)
       })
       .catch((err: unknown) => {
@@ -106,7 +93,7 @@ export function useEngiPayTransactions(options?: {
       cancelled = true
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [resetTick])
+  }, [resetTick, filters?.kind, filters?.startDate, filters?.endDate])
 
   /** Append the next page of results. */
   const loadMore = useCallback(() => {
@@ -118,27 +105,18 @@ export function useEngiPayTransactions(options?: {
 
     setIsLoadingMore(true)
 
-    const params = new URLSearchParams({ limit: String(limit), cursor })
-    fetch(`/api/v1/transactions?${params}`, {
-      headers: { Authorization: `Bearer ${token}` },
-    })
-      .then(async (res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`)
-        return res.json() as Promise<TransactionPage>
-      })
-      .then((page) => {
-        setTransactions((prev) => {
-          const next = [...prev, ...page.items]
-          return maxItems ? next.slice(0, maxItems) : next
-        })
+    apiClient
+      .getTransactions({ limit, cursor, filters }, token)
+      .then((page: TransactionPage) => {
+        setTransactions((prev) => mergeTransactionItems(prev, page.items, maxItems))
         setCursor(page.next_cursor)
-        setHasMore(page.next_cursor !== null)
+        setHasMore(hasMoreAfterNextPage(page))
         setIsLoadingMore(false)
       })
       .catch(() => {
         setIsLoadingMore(false)
       })
-  }, [cursor, isLoadingMore, limit, maxItems])
+  }, [cursor, isLoadingMore, limit, maxItems, filters])
 
   return { transactions, isLoading, isLoadingMore, error, hasMore, loadMore, refetch }
 }

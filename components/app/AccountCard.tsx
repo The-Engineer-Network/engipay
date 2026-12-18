@@ -8,10 +8,21 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Skeleton } from "@/components/ui/skeleton"
 import { PendingServiceNote } from "@/components/app/PendingServiceNote"
+import { useStellarWallet } from "@/contexts/StellarWalletContext"
 import { useWallet } from "@/contexts/WalletContext"
 import { useEvmSignIn } from "@/hooks/use-evm-sign-in"
+import { useStellarSignIn } from "@/hooks/use-stellar-sign-in"
 import { useToast } from "@/hooks/use-toast"
-import { ApiRequestError, apiRequest, readSessionToken } from "@/lib/api"
+import {
+  ApiRequestError,
+  apiRequest,
+  getKycStatus,
+  logout,
+  readSessionToken,
+  startKycSession,
+  type KycStatus,
+} from "@/lib/api"
+import { stellarNetwork } from "@/lib/stellar"
 import { checkTag } from "@/lib/tags"
 
 /** The signed-in user's profile, as GET /v1/me returns it. */
@@ -21,28 +32,48 @@ interface Profile {
   daily_limit: string
 }
 
+const KYC_STATUS_LABELS: Record<KycStatus["status"], string> = {
+  unverified: "Not verified",
+  pending: "Verification pending",
+  verified: "Verified",
+  rejected: "Verification rejected",
+}
+
 /**
  * The Account section of Settings: the user's tag, KYC tier and daily limit,
- * with a form to set the tag. With no session it offers to sign in with the
- * connected Ethereum wallet.
+ * with a form to set the tag. With no session it offers to sign in with a
+ * connected wallet.
  */
 export function AccountCard() {
   const queryClient = useQueryClient()
   const { toast } = useToast()
   const { evmAddress, connectWallet } = useWallet()
-  const { signIn, isSigning } = useEvmSignIn()
+  const { stellarAddress, stellarWalletName, isSignedIn: isStellarSignedIn } = useStellarWallet()
+  const { signIn: signInWithEvm, isSigning: isEvmSigning } = useEvmSignIn()
+  const { signIn: signInWithStellar, isSigning: isStellarSigning } = useStellarSignIn()
   const [hasSession, setHasSession] = useState(false)
   const [signInError, setSignInError] = useState<string | null>(null)
   const [draft, setDraft] = useState("")
   const [serverError, setServerError] = useState<string | null>(null)
+  const [kycError, setKycError] = useState<string | null>(null)
 
   // The session lives in localStorage, so it is only known after mount. It is
   // re-read when the wallet changes, because disconnecting clears it.
-  useEffect(() => setHasSession(readSessionToken() !== null), [evmAddress])
+  useEffect(
+    () => setHasSession(readSessionToken() !== null),
+    [evmAddress, stellarAddress, isStellarSignedIn]
+  )
 
   const profile = useQuery({
     queryKey: ["profile"],
     queryFn: async () => (await apiRequest<Profile>("/v1/me")) as Profile,
+    enabled: hasSession,
+    retry: false,
+  })
+
+  const kyc = useQuery({
+    queryKey: ["kyc-status"],
+    queryFn: getKycStatus,
     enabled: hasSession,
     retry: false,
   })
@@ -71,6 +102,36 @@ export function AccountCard() {
     },
   })
 
+  const startVerification = useMutation({
+    mutationFn: startKycSession,
+    onSuccess: (session) => {
+      setKycError(null)
+      // Follow the provider's hosted verification URL.
+      window.location.assign(session.url)
+    },
+    onError: (error) => {
+      setKycError(
+        error instanceof ApiRequestError
+          ? error.message
+          : "Could not start identity verification. Try again."
+      )
+    },
+  })
+
+  const signOut = useMutation({
+    mutationFn: logout,
+    onSettled: () => {
+      // Clear the local session whether or not the server call succeeded, so
+      // the UI is signed out even if the token was already invalid.
+      setHasSession(false)
+      setDraft("")
+      setServerError(null)
+      setKycError(null)
+      queryClient.removeQueries({ queryKey: ["profile"] })
+      queryClient.removeQueries({ queryKey: ["kyc-status"] })
+    },
+  })
+
   const check = draft === "" ? null : checkTag(draft)
   const inlineError = check && !check.ok ? check.reason : null
   const currentTag = profile.data?.tag ?? null
@@ -88,7 +149,7 @@ export function AccountCard() {
     if (!evmAddress) return
     setSignInError(null)
     try {
-      await signIn(evmAddress)
+      await signInWithEvm(evmAddress)
       setHasSession(true)
       void queryClient.invalidateQueries({ queryKey: ["profile"] })
     } catch (error) {
@@ -100,6 +161,56 @@ export function AccountCard() {
     }
   }
 
+  async function handleStellarSignIn() {
+    if (!stellarAddress) return
+    setSignInError(null)
+    try {
+      const signTransaction = async (transaction: string, networkPassphrase: string) => {
+        if (stellarWalletName === "Freighter") {
+          const freighter = await import("@stellar/freighter-api")
+          const result = await freighter.signTransaction(transaction, {
+            networkPassphrase,
+            address: stellarAddress,
+          })
+          if (result.error || !result.signedTxXdr) {
+            const message = result.error?.message ?? ""
+            throw new Error(
+              /declin|reject|cancel|denied/i.test(message)
+                ? "You declined the sign-in request in Freighter."
+                : "Freighter could not sign the sign-in transaction."
+            )
+          }
+          return result.signedTxXdr
+        }
+
+        const { restoreStellarSession, signWithWalletConnect } = await import(
+          "@/lib/stellar-walletconnect"
+        )
+        const session = await restoreStellarSession()
+        if (!session || session.address !== stellarAddress) {
+          throw new Error("The connected Stellar wallet is no longer available.")
+        }
+        const expectedChain = `stellar:${stellarNetwork.name === "mainnet" ? "pubnet" : "testnet"}`
+        if (session.chain !== expectedChain) {
+          throw new Error("Switch your Stellar wallet to the EngiPay network, then try again.")
+        }
+        return signWithWalletConnect(session, transaction)
+      }
+
+      await signInWithStellar(stellarAddress, signTransaction)
+      setHasSession(true)
+      void queryClient.invalidateQueries({ queryKey: ["profile"] })
+    } catch (error) {
+      setSignInError(
+        error instanceof ApiRequestError
+          ? error.message
+          : error instanceof Error
+            ? error.message
+            : "Sign-in did not finish. Check your wallet and try again."
+      )
+    }
+  }
+
   return (
     <Card>
       <CardHeader>
@@ -107,99 +218,122 @@ export function AccountCard() {
       </CardHeader>
       <CardContent className="space-y-4">
         {!hasSession ? (
-          evmAddress ? (
+          evmAddress || stellarAddress ? (
             <div className="space-y-3">
               <p className="text-sm text-muted-foreground">
                 Sign in with your wallet to see your tag, tier and daily limit. Your wallet will ask
-                you to sign a message. This does not send anything.
+                you to approve a sign-in request.
               </p>
-              <Button
-                type="button"
-                className="w-full"
-                onClick={handleSignIn}
-                disabled={isSigning}
-              >
-                {isSigning ? "Waiting for your wallet…" : "Sign in with your wallet"}
-              </Button>
-              {signInError && (
-                <p role="alert" className="text-xs text-destructive">
-                  {signInError}
-                </p>
+              {evmAddress && (
+                <Button
+                  type="button"
+                  className="w-full"
+                  onClick={handleSignIn}
+                  disabled={isEvmSigning || isStellarSigning}
+                >
+                  {isEvmSigning ? "Waiting for your wallet…" : "Sign in with your wallet"}
+                </Button>
               )}
+              {stellarAddress && (
+                <Button
+                  type="button"
+                  variant={evmAddress ? "outline" : "default"}
+                  className="w-full"
+                  onClick={handleStellarSignIn}
+                  disabled={isEvmSigning || isStellarSigning}
+                >
+                  {isStellarSigning ? "Waiting for your wallet…" : "Sign in with Stellar wallet"}
+                </Button>
+              )}
+              {signInError && <p className="text-sm text-destructive">{signInError}</p>}
             </div>
           ) : (
             <div className="space-y-3">
-              <PendingServiceNote>
-                Sign in with an Ethereum wallet to see your tag, tier and daily limit. Stellar sign-in
-                is not available yet.
-              </PendingServiceNote>
-              <Button type="button" variant="outline" className="w-full" onClick={connectWallet}>
-                Connect a wallet
+              <p className="text-sm text-muted-foreground">
+                Connect a wallet to sign in and see your tag, tier and daily limit.
+              </p>
+              <Button type="button" className="w-full" onClick={() => void connectWallet()}>
+                Connect wallet
               </Button>
             </div>
           )
-        ) : profile.isPending ? (
-          <div className="space-y-3" aria-busy="true" aria-label="Loading your account">
-            <Skeleton className="h-5 w-full" />
-            <Skeleton className="h-5 w-3/4" />
-          </div>
-        ) : profile.isError ? (
-          <p role="alert" className="text-sm text-destructive">
-            {profile.error instanceof ApiRequestError
-              ? profile.error.message
-              : "Could not load your account."}
-          </p>
         ) : (
           <>
-            <dl className="space-y-3 text-sm">
-              <div className="flex items-center justify-between gap-4">
+            {profile.isLoading ? (
+              <div className="space-y-2">
+                <Skeleton className="h-4 w-32" />
+                <Skeleton className="h-4 w-48" />
+              </div>
+            ) : profile.isError ? (
+              <p className="text-sm text-destructive">
+                {profile.error instanceof ApiRequestError
+                  ? profile.error.message
+                  : "Could not load your profile. Try again."}
+              </p>
+            ) : (
+              <dl className="grid grid-cols-2 gap-2 text-sm">
                 <dt className="text-muted-foreground">Tag</dt>
-                <dd className="font-medium">{currentTag ? `@${currentTag}` : "Not set"}</dd>
-              </div>
-              <div className="flex items-center justify-between gap-4">
+                <dd>{currentTag ? `@${currentTag}` : "Not set"}</dd>
                 <dt className="text-muted-foreground">Tier</dt>
-                <dd className="font-medium">Tier {profile.data.tier}</dd>
-              </div>
-              <div className="flex items-center justify-between gap-4">
+                <dd>{profile.data?.tier ?? "—"}</dd>
                 <dt className="text-muted-foreground">Daily limit</dt>
-                <dd className="font-medium">{profile.data.daily_limit}</dd>
-              </div>
-            </dl>
+                <dd>{profile.data?.daily_limit ?? "—"}</dd>
+              </dl>
+            )}
 
-            <form onSubmit={handleSubmit} className="space-y-2" noValidate>
-              <Label htmlFor="account-tag">{currentTag ? "Change your tag" : "Choose a tag"}</Label>
-              <div className="flex items-center gap-2">
-                <span className="text-muted-foreground" aria-hidden="true">
-                  @
-                </span>
+            <form className="space-y-2" onSubmit={handleSubmit}>
+              <Label htmlFor="account-tag">Tag</Label>
+              <div className="flex gap-2">
                 <Input
                   id="account-tag"
                   value={draft}
-                  onChange={(event) => {
-                    setDraft(event.target.value)
-                    setServerError(null)
-                  }}
-                  placeholder="alice_92"
+                  onChange={(event) => setDraft(event.target.value)}
+                  placeholder="your-tag"
                   autoComplete="off"
-                  aria-invalid={inlineError !== null || serverError !== null}
-                  aria-describedby="account-tag-help"
                 />
+                <Button type="submit" disabled={!canSave}>
+                  {saveTag.isPending ? "Saving…" : "Save"}
+                </Button>
               </div>
-              <p
-                id="account-tag-help"
-                role={inlineError || serverError ? "alert" : undefined}
-                className={
-                  inlineError || serverError
-                    ? "text-xs text-destructive"
-                    : "text-xs text-muted-foreground"
-                }
-              >
-                {serverError ?? inlineError ?? "3 to 20 letters, numbers or underscores."}
-              </p>
-              <Button type="submit" disabled={!canSave}>
-                {saveTag.isPending ? "Saving…" : "Save tag"}
-              </Button>
+              {inlineError && <p className="text-sm text-destructive">{inlineError}</p>}
+              {serverError && <p className="text-sm text-destructive">{serverError}</p>}
             </form>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <p className="text-sm font-medium">Identity verification</p>
+                  <p className="text-sm text-muted-foreground">
+                    {kyc.isLoading
+                      ? "Checking status…"
+                      : kyc.data
+                        ? KYC_STATUS_LABELS[kyc.data.status]
+                        : "Status unavailable"}
+                  </p>
+                </div>
+                {kyc.data?.status !== "verified" && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => startVerification.mutate()}
+                    disabled={startVerification.isPending}
+                  >
+                    {startVerification.isPending ? "Starting…" : "Verify identity"}
+                  </Button>
+                )}
+              </div>
+              {kycError && <p className="text-sm text-destructive">{kycError}</p>}
+            </div>
+
+            <Button
+              type="button"
+              variant="outline"
+              className="w-full"
+              onClick={() => signOut.mutate()}
+              disabled={signOut.isPending}
+            >
+              {signOut.isPending ? "Signing out…" : "Sign out"}
+            </Button>
           </>
         )}
       </CardContent>

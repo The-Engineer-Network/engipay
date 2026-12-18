@@ -19,7 +19,8 @@ import assert from "node:assert/strict"
 // Import ApiRequestError from the stable, already-loaded api.ts so we can
 // use instanceof without worrying about module identity.
 import { ApiRequestError } from "./api.ts"
-import { getMe } from "./api-client.ts"
+import { isAccountFrozenError, isAccountFrozenResponse } from "./api-client.ts"
+import { getMe, getConvertQuote, executeConversion } from "./api-client.ts"
 
 // ── Helper: build a minimal Response ─────────────────────────────────────────
 
@@ -44,6 +45,36 @@ describe("getMe without a session", () => {
   })
 })
 
+// ── Convert endpoints — authenticated (no session in test env) ────────────────
+
+describe("getConvertQuote without a session", () => {
+  it("throws 401 ApiRequestError when no session token is stored", async () => {
+    await assert.rejects(
+      () => getConvertQuote({ from_asset: "USDC", to_asset: "EURC", amount: "10" }),
+      (err: unknown) => {
+        assert.ok(err instanceof ApiRequestError, `expected ApiRequestError, got ${String(err)}`)
+        assert.equal(err.status, 401)
+        assert.equal(err.code, "unauthorized")
+        return true
+      }
+    )
+  })
+})
+
+describe("executeConversion without a session", () => {
+  it("throws 401 ApiRequestError when no session token is stored", async () => {
+    await assert.rejects(
+      () => executeConversion({ from_asset: "USDC", to_asset: "EURC", amount: "10" }),
+      (err: unknown) => {
+        assert.ok(err instanceof ApiRequestError, `expected ApiRequestError, got ${String(err)}`)
+        assert.equal(err.status, 401)
+        assert.equal(err.code, "unauthorized")
+        return true
+      }
+    )
+  })
+})
+
 // ── ApiRequestError shape ─────────────────────────────────────────────────────
 
 describe("ApiRequestError", () => {
@@ -58,6 +89,25 @@ describe("ApiRequestError", () => {
 
   it("is an instance of Error", () => {
     assert.ok(new ApiRequestError(500, "internal", "oops") instanceof Error)
+  })
+
+  it("identifies only account_frozen errors", () => {
+    assert.equal(
+      isAccountFrozenError(new ApiRequestError(403, "account_frozen", "frozen")),
+      true
+    )
+    assert.equal(
+      isAccountFrozenError(new ApiRequestError(403, "limit_exceeded", "limited")),
+      false
+    )
+    assert.equal(isAccountFrozenError(new Error("frozen")), false)
+  })
+
+  it("identifies only account_frozen response bodies", () => {
+    assert.equal(isAccountFrozenResponse({ error: { code: "account_frozen" } }), true)
+    assert.equal(isAccountFrozenResponse({ error: { code: "limit_exceeded" } }), false)
+    assert.equal(isAccountFrozenResponse({ error: "account_frozen" }), false)
+    assert.equal(isAccountFrozenResponse(null), false)
   })
 })
 

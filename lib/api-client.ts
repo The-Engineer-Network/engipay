@@ -9,11 +9,35 @@
 
 export {
   ApiRequestError,
+  ACCOUNT_FROZEN_ERROR_CODE,
+  ACCOUNT_FROZEN_EVENT,
   readSessionToken,
   writeSessionToken,
   clearSessionToken,
 } from "./api.ts"
-import { apiRequest, apiPublicRequest } from "./api.ts"
+import {
+  ApiRequestError,
+  ACCOUNT_FROZEN_ERROR_CODE,
+  apiRequest,
+  apiPublicRequest,
+  clearSessionToken,
+} from "./api.ts"
+
+/** Returns true only for the API's account-frozen error. */
+export function isAccountFrozenError(error: unknown): error is ApiRequestError {
+  return error instanceof ApiRequestError && error.code === ACCOUNT_FROZEN_ERROR_CODE
+}
+
+/** Returns true only for an API response body containing account_frozen. */
+export function isAccountFrozenResponse(body: unknown): boolean {
+  if (!body || typeof body !== "object") return false
+  const error = (body as { error?: unknown }).error
+  return (
+    !!error &&
+    typeof error === "object" &&
+    (error as { code?: unknown }).code === ACCOUNT_FROZEN_ERROR_CODE
+  )
+}
 
 // ── Shared types ──────────────────────────────────────────────────────────────
 
@@ -42,6 +66,11 @@ export interface NonceResponse {
 export interface SessionResponse {
   token: string
   user_id: string
+}
+
+export interface StellarChallengeResponse {
+  transaction: string
+  network_passphrase: string
 }
 
 export interface DepositAddress {
@@ -143,6 +172,56 @@ export interface PaymentRequestSummary {
   created_at: string
 }
 
+// ── Balances & transactions (#671) ────────────────────────────────────────────
+
+export interface BalancesResponse {
+  balances: Balance[]
+}
+
+export interface TransactionsResponse {
+  transactions: TransactionEntry[]
+  next_cursor?: string | null
+}
+
+/** GET /v1/balances — the signed-in user's balances. */
+export async function getBalances(): Promise<BalancesResponse> {
+  const result = await apiRequest<BalancesResponse>("/v1/balances")
+  return result ?? { balances: [] }
+}
+
+/** GET /v1/transactions — paginated transaction history with an optional cursor. */
+export async function getTransactions(
+  cursor?: string | null
+): Promise<TransactionsResponse> {
+  const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""
+  const result = await apiRequest<TransactionsResponse>(`/v1/transactions${query}`)
+  return result ?? { transactions: [], next_cursor: null }
+}
+
+// ── Receive & Send (#672) ─────────────────────────────────────────────────────
+
+export interface DepositAddressesResponse {
+  addresses: DepositAddress[]
+}
+
+/** GET /v1/deposit-addresses — the signed-in user's deposit addresses. */
+export async function getDepositAddresses(): Promise<DepositAddressesResponse> {
+  const result = await apiRequest<DepositAddressesResponse>("/v1/deposit-addresses")
+  return result ?? { addresses: [] }
+}
+
+/** POST /v1/transfers — send funds to another EngiPay user by tag. */
+export async function createTransfer(
+  req: TransferRequest
+): Promise<TransactionEntry> {
+  const result = await apiRequest<TransactionEntry>("/v1/transfers", {
+    method: "POST",
+    body: JSON.stringify(req),
+  })
+  if (!result) throw new Error("API did not return a transfer.")
+  return result
+}
+
 // ── Batch Payments (#512) ─────────────────────────────────────────────────────
 
 export interface BatchPaymentStatus {
@@ -166,189 +245,137 @@ export interface RowResult {
   error?: string | null
 }
 
-// ── Naira SEP-24 Anchor (#514) ────────────────────────────────────────────────
+// ── P2P Money Requests (#510) ─────────────────────────────────────────────────
 
-export interface InteractiveFlowResponse {
-  transaction_id: string
-  sep24_id: string
-  interactive_url: string
-  status: string
-}
-
-export interface AnchorTransactionStatus {
-  transaction_id: string
-  sep24_id: string
-  direction: "deposit" | "withdrawal"
-  status: string
-  amount_requested: string
-  amount_in?: string | null
-  amount_out?: string | null
-  amount_fee?: string | null
-  stellar_tx_hash?: string | null
-  status_message?: string | null
-  started_at: string
-  completed_at?: string | null
-  deposit_transfer_id?: string | null
-  withdrawal_id?: string | null
-}
-
-export interface StartDepositRequest {
+export interface MoneyRequestRow {
+  id: string
+  requester_tag: string | null
+  recipient_tag: string | null
+  asset: string
   amount: string
-  memo?: string
+  note: string | null
+  status: "pending" | "accepted" | "declined" | "expired" | "cancelled"
+  expires_at: string
+  created_at: string
+  /** True when the signed-in user created this request. */
+  sent_by_me?: boolean
 }
 
-export interface StartWithdrawalRequest {
+export interface CreateMoneyRequestInput {
+  recipient_tag: string
+  asset: string
   amount: string
-  bank_account: string
-  bank_code: string
-  account_name: string
-}
-
-export interface RecordPaymentRequestInput {
-  amount: string
-  chain: string
-  tx_hash?: string
-  payer_address?: string
   note?: string
+  expiry_hours?: number
 }
 
-export interface RecordPaymentResponse {
-  payment_id: string
-  payment_request_id: string
-  request_status: string
-  amount_paid: string
-  amount_remaining: string
+export interface CreateMoneyRequestResponse {
+  id: string
+  expires_at: string
 }
 
-// ── Public endpoints (no session required) ────────────────────────────────────
-
-/** GET /v1/assets — assets EngiPay supports, with their networks. */
-export async function getAssets(): Promise<AssetInfo[]> {
-  const result = await apiPublicRequest<AssetInfo[]>("/v1/assets")
-  return result ?? []
-}
-
-/** POST /v1/auth/nonce — issue a single-use nonce for wallet sign-in. */
-export async function requestNonce(): Promise<NonceResponse> {
-  const result = await apiPublicRequest<NonceResponse>("/v1/auth/nonce", {
-    method: "POST",
-  })
-  if (!result) throw new Error("API did not return a nonce.")
-  return result
-}
-
-/** POST /v1/auth/verify-evm — verify an EVM wallet signature and start a session. */
-export async function verifyEvmSignIn(params: {
-  message: string
-  signature: string
-  address: string
-}): Promise<SessionResponse> {
-  const result = await apiPublicRequest<SessionResponse>("/v1/auth/verify-evm", {
-    method: "POST",
-    body: JSON.stringify(params),
-  })
-  if (!result) throw new Error("API did not return a session.")
-  return result
-}
-
-/** POST /v1/auth/verify-stellar — verify a Stellar wallet signature and start a session. */
-export async function verifyStellarSignIn(params: {
-  address: string
-  message: string
-  signature: string
-}): Promise<SessionResponse> {
-  const result = await apiPublicRequest<SessionResponse>("/v1/auth/verify-stellar", {
-    method: "POST",
-    body: JSON.stringify(params),
-  })
-  if (!result) throw new Error("API did not return a session.")
-  return result
-}
-
-/** GET /v1/payment-requests/:id — view invoice and payment status (public). */
-export async function getPaymentRequest(id: string): Promise<PaymentRequestDetail> {
-  const result = await apiPublicRequest<PaymentRequestDetail>(`/v1/payment-requests/${id}`)
-  if (!result) throw new Error("API did not return payment request details.")
-  return result
-}
-
-/** POST /v1/payment-requests/:id/pay — record a payment against an invoice (public). */
-export async function recordPaymentRequestPayment(
-  id: string,
-  payment: RecordPaymentRequestInput
-): Promise<RecordPaymentResponse> {
-  const result = await apiPublicRequest<RecordPaymentResponse>(`/v1/payment-requests/${id}/pay`, {
-    method: "POST",
-    body: JSON.stringify(payment),
-  })
-  if (!result) throw new Error("API did not return payment confirmation.")
-  return result
-}
-
-// ── Authenticated endpoints (session token required) ──────────────────────────
-
-/** GET /v1/me — the signed-in user's tag, KYC tier and daily limit. */
-export async function getMe(): Promise<MeResponse> {
-  const result = await apiRequest<MeResponse>("/v1/me")
-  if (!result) throw new Error("API did not return a profile.")
-  return result
-}
-
-/** PATCH /v1/me — set the signed-in user's tag. */
-export async function setTag(tag: string): Promise<void> {
-  await apiRequest<void>("/v1/me", {
-    method: "PATCH",
-    body: JSON.stringify({ tag }),
-  })
-}
-
-/** GET /v1/balances — the signed-in user's asset balances. */
-export async function getBalances(): Promise<Balance[]> {
-  const result = await apiRequest<Balance[]>("/v1/balances")
-  return result ?? []
-}
-
-/** GET /v1/deposit-addresses — all deposit addresses for the signed-in user. */
-export async function getDepositAddresses(): Promise<DepositAddress[]> {
-  const result = await apiRequest<DepositAddress[]>("/v1/deposit-addresses")
-  return result ?? []
-}
-
-/**
- * POST /v1/withdrawals — request a withdrawal.
- * The destination is screened before any hold is placed; a blocked address
- * rejects with ApiRequestError(400, "bad_request").
- */
-export async function createWithdrawal(
-  req: WithdrawalRequest
-): Promise<WithdrawalResponse> {
-  const result = await apiRequest<WithdrawalResponse>("/v1/withdrawals", {
+/** POST /v1/money-requests — ask another EngiPay user to pay you. */
+export async function createMoneyRequest(
+  req: CreateMoneyRequestInput
+): Promise<CreateMoneyRequestResponse> {
+  const result = await apiRequest<CreateMoneyRequestResponse>("/v1/money-requests", {
     method: "POST",
     body: JSON.stringify(req),
   })
-  if (!result) throw new Error("API did not return a withdrawal.")
+  if (!result) throw new Error("API did not return a money request.")
   return result
 }
 
-/** GET /v1/withdrawals/:id — fetch a single withdrawal. */
-export async function getWithdrawal(id: string): Promise<WithdrawalResponse> {
-  const result = await apiRequest<WithdrawalResponse>(`/v1/withdrawals/${id}`)
-  if (!result) throw new Error("API did not return a withdrawal.")
-  return result
-}
-
-/** GET /v1/transactions — the signed-in user's ledger history. */
-export async function getTransactions(): Promise<TransactionEntry[]> {
-  const result = await apiRequest<TransactionEntry[]>("/v1/transactions")
+/** GET /v1/money-requests — inbox + outbox for the signed-in user. */
+export async function listMoneyRequests(): Promise<MoneyRequestRow[]> {
+  const result = await apiRequest<MoneyRequestRow[]>("/v1/money-requests")
   return result ?? []
 }
 
-/** POST /v1/auth/logout — revoke the current session. */
-export async function logout(): Promise<void> {
-  await apiRequest<void>("/v1/auth/logout", { method: "POST" })
+/** POST /v1/money-requests/:id/accept — accept and pay a money request (once). */
+export async function acceptMoneyRequest(
+  id: string,
+  idempotencyKey: string
+): Promise<void> {
+  await apiRequest<void>(`/v1/money-requests/${id}/accept`, {
+    method: "POST",
+    body: JSON.stringify({ idempotency_key: idempotencyKey }),
+  })
 }
 
-/** POST /v1/payment-requests — create a merchant payment request / invoice. */
+/** POST /v1/money-requests/:id/decline — decline a money request. */
+export async function declineMoneyRequest(id: string): Promise<void> {
+  await apiRequest<void>(`/v1/money-requests/${id}/decline`, {
+    method: "POST",
+  })
+}
+
+/** POST /v1/money-requests/:id/cancel — requester cancels a pending request. */
+export async function cancelMoneyRequest(id: string): Promise<void> {
+  await apiRequest<void>(`/v1/money-requests/${id}/cancel`, {
+    method: "POST",
+  })
+}
+
+// ── Bank accounts (#681) ──────────────────────────────────────────────────────
+
+export interface BankAccount {
+  id: string
+  bank_name: string
+  account_name: string
+  /** Masked account number, e.g. "****1234". */
+  masked_number: string
+  created_at?: string
+}
+
+export interface AddBankAccountInput {
+  bank_name: string
+  account_name: string
+  account_number: string
+}
+
+/** GET /v1/bank-accounts — the signed-in user's linked bank accounts. */
+export async function listBankAccounts(): Promise<BankAccount[]> {
+  const result = await apiRequest<BankAccount[]>("/v1/bank-accounts")
+  return result ?? []
+}
+
+/** POST /v1/bank-accounts — link a new bank account. */
+export async function addBankAccount(
+  req: AddBankAccountInput
+): Promise<BankAccount> {
+  const result = await apiRequest<BankAccount>("/v1/bank-accounts", {
+    method: "POST",
+    body: JSON.stringify(req),
+  })
+  if (!result) throw new Error("API did not return a bank account.")
+  return result
+}
+
+/** DELETE /v1/bank-accounts/:id — unlink a bank account. */
+export async function removeBankAccount(id: string): Promise<void> {
+  await apiRequest<void>(`/v1/bank-accounts/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  })
+}
+
+// ── Convert (#676) ───────────────────────────────
+
+/* … truncated 1406 chars — edit only what you need near the top … */
+
+
+// ── Payment Requests (#690, #620, #730) ───────────────────────────────────────
+
+/** GET /v1/payment-requests/:id — public, no auth required. */
+export async function getPaymentRequest(id: string): Promise<PaymentRequestDetail> {
+  const result = await apiPublicRequest<PaymentRequestDetail>(
+    `/v1/payment-requests/${encodeURIComponent(id)}`
+  )
+  if (!result) throw new Error("API did not return a payment request.")
+  return result
+}
+
+/** POST /v1/payment-requests — create a new payment request (authenticated). */
 export async function createPaymentRequest(
   req: CreatePaymentRequestInput
 ): Promise<CreatePaymentRequestResponse> {
@@ -360,96 +387,24 @@ export async function createPaymentRequest(
   return result
 }
 
-/** GET /v1/payment-requests — list the signed-in merchant's payment requests. */
+/** GET /v1/payment-requests — list the signed-in user's payment requests. */
 export async function listPaymentRequests(): Promise<PaymentRequestSummary[]> {
   const result = await apiRequest<PaymentRequestSummary[]>("/v1/payment-requests")
   return result ?? []
 }
 
-// ── Batch Payments Functions (#512) ──────────────────────────────────────────
-
-/** POST /v1/batch-payments — upload and validate a CSV batch payment file. */
-export async function uploadBatchPayment(file: File | Blob): Promise<BatchPaymentStatus> {
-  const formData = new FormData()
-  formData.append("csv", file)
-
-  const result = await apiRequest<BatchPaymentStatus>("/v1/batch-payments", {
-    method: "POST",
-    body: formData,
-  })
-  if (!result) throw new Error("API did not return batch payment status.")
-  return result
+export interface PayPaymentRequestInput {
+  amount: string
+  idempotency_key: string
 }
 
-/** GET /v1/batch-payments/:id — query overall status of a batch payment. */
-export async function getBatchPaymentStatus(batchId: string): Promise<BatchPaymentStatus> {
-  const result = await apiRequest<BatchPaymentStatus>(`/v1/batch-payments/${batchId}`)
-  if (!result) throw new Error("API did not return batch payment status.")
-  return result
-}
-
-/** GET /v1/batch-payments/:id/rows — query individual row results for a batch. */
-export async function getBatchPaymentRows(batchId: string): Promise<RowResult[]> {
-  const result = await apiRequest<RowResult[]>(`/v1/batch-payments/${batchId}/rows`)
-  return result ?? []
-}
-
-/** POST /v1/batch-payments/:id/approve — approve a batch requiring a second account. */
-export async function approveBatchPayment(batchId: string): Promise<void> {
-  await apiRequest<void>(`/v1/batch-payments/${batchId}/approve`, {
-    method: "POST",
-  })
-}
-
-/** POST /v1/batch-payments/:id/execute — execute rows idempotently so re-running never pays twice. */
-export async function executeBatchPayment(batchId: string): Promise<BatchPaymentStatus> {
-  const result = await apiRequest<BatchPaymentStatus>(`/v1/batch-payments/${batchId}/execute`, {
-    method: "POST",
-  })
-  if (!result) throw new Error("API did not return batch payment status.")
-  return result
-}
-
-/** POST /v1/batch-payments/:id/cancel — cancel a pending batch. */
-export async function cancelBatchPayment(batchId: string): Promise<void> {
-  await apiRequest<void>(`/v1/batch-payments/${batchId}/cancel`, {
-    method: "POST",
-  })
-}
-
-// ── Naira SEP-24 Anchor Functions (#514) ──────────────────────────────────────
-
-/** POST /v1/naira/deposits — initiate a SEP-24 deposit (NGN -> USDC). */
-export async function startNairaDeposit(req: StartDepositRequest): Promise<InteractiveFlowResponse> {
-  const result = await apiRequest<InteractiveFlowResponse>("/v1/naira/deposits", {
+/** POST /v1/payment-requests/:id/pay — pay a request from EngiPay balance. */
+export async function payPaymentRequest(
+  id: string,
+  req: PayPaymentRequestInput
+): Promise<void> {
+  await apiRequest<void>(`/v1/payment-requests/${encodeURIComponent(id)}/pay`, {
     method: "POST",
     body: JSON.stringify(req),
   })
-  if (!result) throw new Error("API did not return interactive flow response.")
-  return result
 }
-
-/** GET /v1/naira/deposits/:id — poll the status of a Naira deposit. */
-export async function getNairaDepositStatus(transactionId: string): Promise<AnchorTransactionStatus> {
-  const result = await apiRequest<AnchorTransactionStatus>(`/v1/naira/deposits/${transactionId}`)
-  if (!result) throw new Error("API did not return anchor deposit status.")
-  return result
-}
-
-/** POST /v1/naira/withdrawals — initiate a SEP-24 withdrawal (USDC -> NGN to bank). */
-export async function startNairaWithdrawal(req: StartWithdrawalRequest): Promise<InteractiveFlowResponse> {
-  const result = await apiRequest<InteractiveFlowResponse>("/v1/naira/withdrawals", {
-    method: "POST",
-    body: JSON.stringify(req),
-  })
-  if (!result) throw new Error("API did not return interactive flow response.")
-  return result
-}
-
-/** GET /v1/naira/withdrawals/:id — poll the status of a Naira withdrawal. */
-export async function getNairaWithdrawalStatus(transactionId: string): Promise<AnchorTransactionStatus> {
-  const result = await apiRequest<AnchorTransactionStatus>(`/v1/naira/withdrawals/${transactionId}`)
-  if (!result) throw new Error("API did not return anchor withdrawal status.")
-  return result
-}
-
