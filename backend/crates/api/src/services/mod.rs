@@ -2,6 +2,7 @@
 //! itself does not know about, such as AML velocity limits and SEP-23 muxed
 //! address derivation.
 
+pub mod kyc_provider;
 pub mod limits;
 pub mod stellar_muxed;
 pub mod payment_requests;
