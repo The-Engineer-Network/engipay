@@ -13,6 +13,7 @@ import { useWallet } from "@/contexts/WalletContext"
 import { useStellarWallet } from "@/contexts/StellarWalletContext"
 import { stellarNetwork } from "@/lib/stellar"
 import { activeChain } from "@/lib/wagmi"
+import { VerificationSection } from "@/components/app/VerificationSection"
 import { shortenAddress } from "@/lib/payment-uri"
 import {
   exportData,
@@ -214,6 +215,8 @@ export default function SettingsPage() {
           )}
         </CardContent>
       </Card>
+
+      <VerificationSection />
 
       <Card>
         <CardHeader>

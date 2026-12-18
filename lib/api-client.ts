@@ -408,3 +408,95 @@ export async function payPaymentRequest(
     body: JSON.stringify(req),
   })
 }
+
+/** GET /v1/me — the signed-in user's tag, tier and daily limit. */
+export async function getMe(): Promise<MeResponse> {
+  const result = await apiRequest<MeResponse>("/v1/me")
+  if (!result) throw new Error("API did not return account info.")
+  return result
+}
+
+// ── KYC / identity verification (#857) ────────────────────────────────────────
+
+export interface KycSessionResponse {
+  provider_ref: string
+  redirect_url: string
+  /** Alias for redirect_url, used by older callers. */
+  url: string
+  tier: number
+  outcome: string
+}
+
+export interface LatestKycSession {
+  provider_ref: string
+  outcome: string
+  tier: number
+  tier_before: number
+  created_at: string
+}
+
+export interface KycStatus {
+  status: "unverified" | "pending" | "verified" | "rejected"
+  tier?: number
+  outcome?: string
+  provider_ref?: string
+  created_at?: string
+}
+
+/** POST /v1/kyc/session — start a KYC session and return the provider flow URL. */
+export async function startKycSession(): Promise<KycSessionResponse> {
+  const result = await apiRequest<{
+    provider_ref: string
+    redirect_url: string
+    tier: number
+    outcome: string
+  }>("/v1/kyc/session", { method: "POST" })
+  if (!result) throw new Error("API did not return a KYC session.")
+  return {
+    provider_ref: result.provider_ref,
+    redirect_url: result.redirect_url,
+    url: result.redirect_url,
+    tier: result.tier,
+    outcome: result.outcome,
+  }
+}
+
+/** GET /v1/kyc/session — the caller's latest KYC session. */
+export async function getKycSession(): Promise<LatestKycSession> {
+  const result = await apiRequest<LatestKycSession>("/v1/kyc/session")
+  if (!result) throw new Error("API did not return a KYC session.")
+  return result
+}
+
+/** Back-compat alias used by older screens. */
+export async function getKycStatus(): Promise<KycStatus> {
+  try {
+    const session = await getKycSession()
+    const status =
+      session.outcome === "verified"
+        ? "verified"
+        : session.outcome === "pending"
+          ? "pending"
+          : session.outcome === "failed"
+            ? "rejected"
+            : "unverified"
+    return {
+      status,
+      tier: session.tier,
+      outcome: session.outcome,
+      provider_ref: session.provider_ref,
+      created_at: session.created_at,
+    }
+  } catch (error) {
+    if (error instanceof ApiRequestError && error.status === 404) {
+      return { status: "unverified" }
+    }
+    throw error
+  }
+}
+
+/** Alias names for compatibility. */
+export const createKycSession = startKycSession
+export const fetchKycSession = getKycSession
+export const fetchKycStatus = getKycStatus
+export type KycSession = LatestKycSession
