@@ -138,8 +138,7 @@ impl DatabaseRouter {
         F: FnOnce(&PgPool) -> impl Future<Output = Result<T, sqlx::Error>> + Send,
     {
         let status = self.check_replica_status().await;
-        let use_replica = self.should_use_replica(5.0, is_money_operation); // 5 second tolerance
-        
+        let use_replica = self.should_use_replica(5.0, is_money_operation); // 5 second tolerance        
         let pool = self.get_pool_for_read(use_replica);
         
         if let Some(pool) = pool {
