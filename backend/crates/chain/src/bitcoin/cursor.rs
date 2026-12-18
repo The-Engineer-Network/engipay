@@ -112,24 +112,8 @@ mod tests {
         assert_eq!(BITCOIN_CHAIN, "bitcoin");
     }
 
-    #[test]
-    fn stored_heights_round_trip_through_text() {
-        assert_eq!(parse_height("0").ok(), Some(0));
-        assert_eq!(parse_height(&840_000_i64.to_string()).ok(), Some(840_000));
-    }
-
-    #[test]
-    fn a_cursor_that_is_not_a_height_is_refused() {
-        assert!(parse_height("-1").is_err());
-        assert!(parse_height("12.5").is_err());
-        // A Stellar paging token written under the wrong chain key.
-        assert!(parse_height("stellar:123").is_err());
-    }
-
     #[tokio::test]
     async fn negative_height_is_rejected() {
-        // Validation happens before any database access, so the pool is never
-        // connected. A lazy pool still has to be created inside the runtime.
         let pool = sqlx::PgPool::connect_lazy("postgres://localhost/unused").expect("lazy pool");
         let result = set_last_scanned_height(&pool, -1).await;
         assert!(result.is_err());

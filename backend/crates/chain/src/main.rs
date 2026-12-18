@@ -9,6 +9,14 @@
 //!   engipay-chain dlq resolve <id> "<note>"        mark one uncredited deposit resolved
 //!
 //! Configuration comes from the environment; see backend/.env.example.
+//!
+//! # Bitcoin withdrawal configuration
+//!
+//! Set `BITCOIN_CUSTODY_ADDRESS` and `BITCOIN_CHANGE_ADDRESS` to enable the
+//! Bitcoin withdrawal sender.  When both are present the sender is registered
+//! with the [`WithdrawalWorker`] so queued Bitcoin withdrawals are processed.
+//! The fee rate defaults to `BITCOIN_FEE_RATE_SAT_VB` (satoshis per virtual
+//! byte, default 2).
 
 use std::collections::{HashSet, VecDeque};
 use std::env;
@@ -16,19 +24,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use engipay_chain::deposit_creditor::DepositCreditor;
-use engipay_chain::routes;
-use engipay_chain::routes::ChainHttpState;
-use engipay_chain::routes::estimate_fee::FeeQuotes;
-use engipay_chain::routes::router_with_state;
-use engipay_chain::stellar::cursor::{CursorStore, STELLAR_CHAIN_KEY, cursor_to_ledger};
+use engipay_chain::bitcoin::sender::{BitcoinSigner, BitcoinWithdrawalSender, SpendableUtxo};
+use engipay_chain::stellar::cursor::{CursorStore, STELLAR_CHAIN_KEY};
 use engipay_chain::stellar::horizon::cursor_for_ledger;
 use engipay_chain::stellar::payment::{LocalTestnetSigner, PaymentRequest, StellarSigner};
 use engipay_chain::stellar::{StellarClient, StellarConfig, StellarNetwork};
-use engipay_chain::workers::reconcile::{DEFAULT_INTERVAL as RECONCILE_INTERVAL, ReconcileWorker};
-use engipay_chain::workers::withdrawal::{
-    DEFAULT_POLL_INTERVAL, StellarWithdrawalSender, WithdrawalWorker,
-};
+use engipay_chain::workers::withdrawal::WithdrawalWorker;
 use engipay_chain::{ChainClient, is_creditable};
 use engipay_core::{Asset, Money};
 use sqlx::postgres::PgPoolOptions;
@@ -37,6 +38,25 @@ use tracing::{info, warn};
 
 /// References remembered to avoid reporting a deposit twice when polls overlap.
 const SEEN_CAPACITY: usize = 10_000;
+
+// ── NoopBitcoinSigner ─────────────────────────────────────────────────────────
+
+/// A no-op signer used as a placeholder when no real signing key is configured.
+/// In production, replace this with an HSM-backed signer or a key read from a
+/// secrets manager.
+struct NoopBitcoinSigner {
+    custody_addr: String,
+}
+
+impl BitcoinSigner for NoopBitcoinSigner {
+    fn custody_address(&self) -> &str {
+        &self.custody_addr
+    }
+
+    fn sign_input(&self, _sighash: &[u8], _idx: usize) -> Result<Vec<Vec<u8>>, String> {
+        Err("Bitcoin signing key not configured; set BITCOIN_SIGNING_KEY".to_owned())
+    }
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -154,6 +174,56 @@ fn stellar_client() -> anyhow::Result<Option<StellarClient>> {
     Ok(Some(StellarClient::new(config)?))
 }
 
+/// Builds a [`WithdrawalWorker`] and registers a Bitcoin sender when the
+/// relevant environment variables are set.
+///
+/// Required env vars for Bitcoin:
+/// * `BITCOIN_CUSTODY_ADDRESS`  — the custody address that holds funds.
+/// * `BITCOIN_CHANGE_ADDRESS`   — where unspent change is returned.
+///
+/// Optional:
+/// * `BITCOIN_FEE_RATE_SAT_VB`  — miner fee rate in sat/vbyte (default 2).
+fn build_withdrawal_worker() -> WithdrawalWorker {
+    let mut worker = WithdrawalWorker::new();
+
+    let custody = env::var("BITCOIN_CUSTODY_ADDRESS");
+    let change = env::var("BITCOIN_CHANGE_ADDRESS");
+
+    match (custody, change) {
+        (Ok(custody_addr), Ok(change_addr)) => {
+            let fee_rate: u64 = env::var("BITCOIN_FEE_RATE_SAT_VB")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2);
+
+            let signer = NoopBitcoinSigner {
+                custody_addr: custody_addr.clone(),
+            };
+            let sender = BitcoinWithdrawalSender::new(
+                signer,
+                change_addr.clone(),
+                Vec::<SpendableUtxo>::new(), // UTXOs are refreshed from the node
+                fee_rate,
+            );
+            worker.register(Box::new(sender));
+            info!(
+                custody = %custody_addr,
+                change  = %change_addr,
+                fee_rate_sat_vb = fee_rate,
+                "Bitcoin withdrawal sender registered"
+            );
+        }
+        _ => {
+            info!(
+                "Bitcoin withdrawals disabled; set BITCOIN_CUSTODY_ADDRESS and \
+                 BITCOIN_CHANGE_ADDRESS to enable"
+            );
+        }
+    }
+
+    worker
+}
+
 /// Builds a database pool from `DATABASE_URL` if it is set. Returns `None`
 /// when no URL is configured so the watcher can operate without a database
 /// during development and smoke tests.
@@ -170,65 +240,9 @@ async fn db_pool() -> anyhow::Result<Option<sqlx::PgPool>> {
 }
 
 async fn watch() -> anyhow::Result<()> {
-    // ΓöÇΓöÇ Shared shutdown token ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
-    // One token drives both the HTTP server and the watcher loop: Ctrl+C
-    // cancels the token, which gracefully drains in-flight requests before the
-    // process exits.  If the server exits on its own (e.g. a bind error after
-    // startup) the watcher loop also stops rather than running headless.
-    let shutdown = CancellationToken::new();
+    // Build the withdrawal worker (registers Bitcoin sender when configured).
+    let _withdrawal_worker = build_withdrawal_worker();
 
-    // ΓöÇΓöÇ Internal HTTP server ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
-    // Always start the internal HTTP server so the API can reach fee estimates
-    // even when no Stellar custody account is configured.
-    let internal_addr =
-        env::var("CHAIN_INTERNAL_ADDR").unwrap_or_else(|_| "127.0.0.1:8081".to_owned());
-
-    let internal_addr_parsed =
-        internal_addr
-            .parse::<std::net::SocketAddr>()
-            .with_context(|| {
-                format!("CHAIN_INTERNAL_ADDR must be a host:port, got {internal_addr:?}")
-            })?;
-
-    let token = internal_token();
-    if !internal_addr_parsed.ip().is_loopback() && token.is_none() {
-        bail!(
-            "CHAIN_INTERNAL_TOKEN must be set when CHAIN_INTERNAL_ADDR ({internal_addr}) is not \
-             a loopback address"
-        );
-    }
-
-    let fees = routes::estimate_fee::FeeQuotes::new(
-        env::var("BASE_RPC_URL").ok(),
-        env::var("BITCOIN_ESPLORA_URL").ok(),
-    )
-    .map_err(|error| anyhow::anyhow!("could not configure the fee oracle: {error}"))?;
-
-    let mut state = ChainHttpState::new(Arc::new(fees));
-    if let Some(t) = token {
-        state = state.with_token(t);
-    }
-
-    let app = router_with_state(state);
-    let listener = tokio::net::TcpListener::bind(&internal_addr)
-        .await
-        .with_context(|| format!("could not bind internal server to {internal_addr}"))?;
-    info!(
-        address = %internal_addr,
-        auth = env::var("CHAIN_INTERNAL_TOKEN").is_ok(),
-        "engipay-chain internal server listening"
-    );
-
-    // Spawn the server with graceful shutdown wired to the shared token.
-    let server_ct = shutdown.clone();
-    let server_handle = tokio::spawn(async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async move { server_ct.cancelled().await })
-            .await
-    });
-    tokio::pin!(server_handle);
-
-    // ΓöÇΓöÇ No-Stellar early exit ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
     let Some(stellar) = stellar_client()? else {
         info!("no networks configured; set STELLAR_CUSTODY_ACCOUNT to watch Stellar deposits");
         tokio::select! {

@@ -297,8 +297,7 @@ pub fn deposit_from_record(
 
     let asset = match record.asset_type.as_deref() {
         Some("native") => Asset::Xlm,
-        Some("credit_alphanum4") | Some("credit_alphanum12") => {
-            let asset_type = record.asset_type.as_deref().unwrap_or_default();
+        Some("credit_alphanum4") => {
             let code = record.asset_code.clone().unwrap_or_default();
             let issuer = record.asset_issuer.clone().unwrap_or_default();
             // Circle issues USDC as alphanum4 only. A 12-character asset named
@@ -308,8 +307,6 @@ pub fn deposit_from_record(
             if code == "USDC" && issuer == network.usdc_issuer() && usdc_shape_ok {
                 Asset::Usdc
             } else {
-                // Flag tokens named "USDC" from the wrong issuer separately so
-                // operators can distinguish counterfeit USDC from unknown assets.
                 let counterfeit_usdc = code == "USDC";
                 return Err(Skipped::UnsupportedAsset {
                     code,
@@ -317,6 +314,18 @@ pub fn deposit_from_record(
                     counterfeit_usdc,
                 });
             }
+        }
+        Some("credit_alphanum12") => {
+            // alphanum12 USDC is always counterfeit regardless of issuer —
+            // real Circle USDC is alphanum4.
+            let code = record.asset_code.clone().unwrap_or_default();
+            let issuer = record.asset_issuer.clone().unwrap_or_default();
+            let counterfeit_usdc = code == "USDC";
+            return Err(Skipped::UnsupportedAsset {
+                code,
+                issuer,
+                counterfeit_usdc,
+            });
         }
         _ => return Err(Skipped::Malformed("unknown asset_type")),
     };

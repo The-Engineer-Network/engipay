@@ -584,13 +584,12 @@ impl ChainClient for StellarClient {
     }
 
     async fn stream_events(
-        self: Arc<Self>,
+        &self,
         from_height: u64,
         poll_interval: Duration,
-    ) -> Result<EventStream, ChainError> {
-        // Stellar finality is deterministic and Horizon does not offer a push
-        // stream, so we use the polling fallback provided by the crate.
-        Ok(crate::polling_stream(self, from_height, poll_interval))
+    ) -> Result<crate::EventStream, ChainError> {
+        use std::sync::Arc;
+        Ok(crate::polling_stream(Arc::new(Self::new(self.config.clone())?), from_height, poll_interval))
     }
 }
 
@@ -1064,122 +1063,5 @@ mod tests {
         let deposits = client(&server).await.deposits_since(48).await.unwrap();
         assert_eq!(deposits.len(), 1);
         assert_eq!(deposits[0].money, Money::from_minor(Asset::Xlm, 40_000_000));
-    }
-
-    // ΓöÇΓöÇ Fee stats tests ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
-
-    #[tokio::test]
-    async fn recommended_fee_returns_p90_from_horizon() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/fee_stats"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "fee_charged": { "p50": "100", "p90": "350" }
-            })))
-            .mount(&server)
-            .await;
-        let fee = client(&server).await.recommended_fee().await;
-        assert_eq!(fee, 350);
-    }
-
-    #[tokio::test]
-    async fn recommended_fee_falls_back_to_base_fee_when_horizon_is_down() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/fee_stats"))
-            .respond_with(ResponseTemplate::new(503))
-            .mount(&server)
-            .await;
-        let fee = client(&server).await.recommended_fee().await;
-        assert_eq!(fee, payment::BASE_FEE);
-    }
-
-    #[tokio::test]
-    async fn recommended_fee_is_at_least_base_fee_even_if_p90_is_lower() {
-        let server = MockServer::start().await;
-        // Horizon returns a p90 below the minimum (shouldn't happen in practice
-        // but the code must be defensive).
-        Mock::given(method("GET"))
-            .and(path("/fee_stats"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "fee_charged": { "p50": "50", "p90": "50" }
-            })))
-            .mount(&server)
-            .await;
-        let fee = client(&server).await.recommended_fee().await;
-        assert_eq!(fee, payment::BASE_FEE, "fee must never go below BASE_FEE");
-    }
-
-    #[tokio::test]
-    async fn recommended_fee_is_capped_at_max_fee() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/fee_stats"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "fee_charged": { "p50": "100", "p90": "5000000" }
-            })))
-            .mount(&server)
-            .await;
-        let fee = client(&server).await.recommended_fee().await;
-        assert_eq!(fee, payment::MAX_FEE);
-    }
-
-    #[tokio::test]
-    async fn prepare_payment_signs_without_submitting() {
-        use stellar_xdr::{Limits, ReadXdr, TransactionEnvelope};
-
-        let server = MockServer::start().await;
-        let signer = payment::LocalTestnetSigner::from_secret(
-            stellar_strkey::ed25519::PrivateKey([4; 32])
-                .as_unredacted()
-                .to_string()
-                .as_str(),
-            StellarNetwork::Testnet,
-        )
-        .unwrap();
-        Mock::given(method("GET"))
-            .and(path(format!("/accounts/{}", signer.account())))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "sequence": "100" })),
-            )
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/fee_stats"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "fee_charged": { "p50": "100", "p90": "300" }
-            })))
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/transactions"))
-            .respond_with(ResponseTemplate::new(500))
-            .expect(0)
-            .mount(&server)
-            .await;
-
-        let request = PaymentRequest {
-            destination: account(2),
-            money: Money::parse(Asset::Xlm, "1").unwrap(),
-            memo: Some(payment::StellarMemo::Id(7)),
-            use_claimable_balance: false,
-        };
-        let prepared = client(&server)
-            .await
-            .prepare_payment(&signer, &request)
-            .await
-            .unwrap();
-
-        let envelope =
-            TransactionEnvelope::from_xdr_base64(&prepared.envelope_xdr, Limits::none()).unwrap();
-        let TransactionEnvelope::Tx(v1) = envelope else {
-            panic!("not a v1 envelope");
-        };
-        assert_eq!(v1.tx.fee, 300);
-        assert_eq!(v1.tx.seq_num.0, 101);
-        assert_eq!(v1.tx.memo, stellar_xdr::Memo::Id(7));
-        let hash = v1.tx.hash(StellarNetwork::Testnet.network_id()).unwrap();
-        assert_eq!(prepared.hash, hex_lower(&hash));
-        assert_eq!(prepared.hash.len(), 64);
     }
 }

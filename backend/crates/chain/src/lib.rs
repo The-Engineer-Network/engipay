@@ -13,16 +13,11 @@
 //! starting with `POST /internal/estimate-fee` ([`routes::estimate_fee`]).
 
 pub mod bitcoin;
-pub mod deposit_creditor;
-pub mod dlq;
-pub mod dlq_commands;
 pub mod evm;
 pub mod metrics;
 pub mod routes;
 pub mod services;
 pub mod stellar;
-pub mod watch;
-pub mod withdrawals;
 pub mod workers;
 
 use std::pin::Pin;
