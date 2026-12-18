@@ -15,9 +15,11 @@ import {
 import { BalanceHero } from "@/components/app/BalanceHero"
 import { AssetList } from "@/components/app/AssetList"
 import { Reveal } from "@/components/marketing/Reveal"
+import { GettingStartedChecklist } from "@/components/dashboard/GettingStartedChecklist"
 import { useWallet } from "@/contexts/WalletContext"
 import { useEngiPayBalances } from "@/hooks/use-engipay-balances"
 import { useEngiPayTransactions } from "@/hooks/use-engipay-transactions"
+import { useChecklistState, useShouldShowChecklist } from "@/hooks/use-checklist-state"
 import type { Balance } from "@/types/dashboard"
 import { cn } from "@/lib/utils"
 
@@ -65,6 +67,9 @@ export default function HomePage() {
   const { balances: walletBalances, isLoadingBalances: isLoadingWallet } = useWallet()
   const { balances: engipayBalances, isLoading: isLoadingEngiPay } = useEngiPayBalances()
   const { transactions, isLoading: isLoadingTx } = useEngiPayTransactions({ maxItems: 5 })
+  
+  const checklistState = useChecklistState()
+  const shouldShowChecklist = useShouldShowChecklist(checklistState)
 
   // Check if user has an active session token for custodial balance
   const hasToken =
@@ -94,6 +99,13 @@ export default function HomePage() {
 
   return (
     <div className="mx-auto max-w-3xl space-y-8">
+      {/* Getting Started Checklist */}
+      {shouldShowChecklist && (
+        <Reveal variant="scale">
+          <GettingStartedChecklist state={checklistState} />
+        </Reveal>
+      )}
+
       {/* Source Switcher if authenticated */}
       {hasToken && (
         <div className="flex items-center justify-center">
