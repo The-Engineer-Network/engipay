@@ -16,14 +16,22 @@
 //! transitions to `failed`. Replaying the same quote_id while `completed` is
 //! idempotent and returns 200.
 //!
+//! ## Get (`GET /v1/convert/orders/{id}`)
+//! Returns the caller's conversion (assets, amounts, rate, fee, status).
+//! Conversions owned by another user (or nonexistent) return 404.
+//!
+//! ## List (`GET /v1/convert/orders`)
+//! Returns the caller's conversions newest first, with `limit` and cursor
+//! pagination matching `/v1/transactions`.
+//!
 //! ## Rounding rule
 //! See [`crate::services::price_source`] for the documented rounding rule.
 //! Summary: floor-divide when computing amounts the user receives; fee rounded
 //! up. The platform can never accidentally give away more than it intends.
 
-use axum::extract::State;
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use engipay_core::{Asset, Money, UserId};
 use serde::{Deserialize, Serialize};
@@ -33,20 +41,27 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::error::ApiError;
 use crate::routes::auth::AuthUser;
+use crate::services::frozen::ensure_not_frozen;
 use crate::services::price_source::{PriceError, apply_price};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/convert/quote", post(create_quote))
         .route("/convert/execute", post(execute_conversion))
+        .route("/convert/orders", get(list_conversions))
+        .route("/convert/orders/{id}", get(get_conversion))
 }
 
 const QUOTE_LIFETIME_SQL: &str = "30 seconds";
+
+const DEFAULT_LIMIT: i64 = 20;
+const MAX_LIMIT: i64 = 100;
 
 // ── Request / response types ──────────────────────────────────────────────────
 
 /// `POST /v1/convert/quote` body.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QuoteRequest {
     pub from_asset: Asset,
     pub to_asset: Asset,
@@ -69,12 +84,15 @@ pub struct QuoteResponse {
     pub fee: String,
     /// Rate as "numerator/denominator" (to_minor per from_minor).
     pub rate: String,
+    /// Price source identifiers used to calculate this quote.
+    pub price_sources: Vec<String>,
     /// RFC 3339 instant after which this quote can no longer be executed.
     pub expires_at: String,
 }
 
 /// `POST /v1/convert/execute` body.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecuteRequest {
     pub quote_id: Uuid,
 }
@@ -87,6 +105,40 @@ pub struct ExecuteResponse {
     /// Amount credited to the user in `to_asset`, decimal string.
     pub amount_out: String,
     pub to_asset: Asset,
+}
+
+/// `GET /v1/convert/orders/{id}` response.
+#[derive(Debug, Serialize)]
+pub struct ConversionResponse {
+    pub id: Uuid,
+    pub from_asset: Asset,
+    pub to_asset: Asset,
+    /// Amount in (source), smallest unit, decimal string.
+    pub amount_in: String,
+    /// Amount out (target), smallest unit, decimal string.
+    pub amount_out: String,
+    /// Fee deducted from `amount_in`, in source-asset smallest units.
+    pub fee: String,
+    /// Rate as "numerator/denominator" (to_minor per from_minor).
+    pub rate: String,
+    pub status: String,
+}
+
+/// `GET /v1/convert/orders` query parameters.
+#[derive(Debug, Deserialize)]
+pub struct ListQuery {
+    /// Maximum number of conversions to return (default 20, max 100).
+    pub limit: Option<i64>,
+    /// Opaque cursor from a previous page's `next_cursor`.
+    pub cursor: Option<String>,
+}
+
+/// `GET /v1/convert/orders` response.
+#[derive(Debug, Serialize)]
+pub struct ListResponse {
+    pub items: Vec<ConversionResponse>,
+    /// Cursor to fetch the next page, or `null` when there are no more.
+    pub next_cursor: Option<String>,
 }
 
 // ── Handlers ──────────────────────────────────────────────────────────────────
@@ -130,6 +182,7 @@ async fn create_quote(
             PriceError::NoPair(f, t) => {
                 ApiError::BadRequest(format!("No conversion rate available for {f}/{t}."))
             }
+            _ => ApiError::Unavailable("A reliable conversion price is not available.".to_string()),
         })?;
 
     let (amount_out, fee) = apply_price(amount_in, &price).ok_or_else(|| {
@@ -143,10 +196,10 @@ async fn create_quote(
     let row = sqlx::query(
         r#"INSERT INTO conversions
                (id, user_id, asset_in, asset_out, amount_in, amount_out,
-                rate, fee, route, status, expires_at)
+                rate, fee, route, status, expires_at, price_sources)
            VALUES (gen_random_uuid(), $1, $2, $3,
                    $4::numeric, $5::numeric, $6::numeric, $7::numeric,
-                   'internal', 'quoted', now() + $8::interval)
+                   'internal', 'quoted', now() + $8::interval, $9::text[])
            RETURNING id,
                      to_char(expires_at AT TIME ZONE 'UTC',
                              'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS expires_at"#,
@@ -159,6 +212,7 @@ async fn create_quote(
     .bind(rate_str.clone())
     .bind(fee.to_string())
     .bind(QUOTE_LIFETIME_SQL)
+    .bind(&price.source_ids)
     .fetch_one(db)
     .await
     .map_err(db_error)?;
@@ -173,6 +227,7 @@ async fn create_quote(
             amount_out: amount_out.to_string(),
             fee: fee.to_string(),
             rate: rate_str,
+            price_sources: price.source_ids,
             expires_at: row.try_get("expires_at").map_err(db_error)?,
         }),
     ))
@@ -189,6 +244,8 @@ async fn execute_conversion(
         .database
         .as_ref()
         .ok_or(ApiError::DatabaseUnavailable)?;
+
+    ensure_not_frozen(db, user_id).await?;
 
     // ── 1. Lock the quote row ─────────────────────────────────────────────────
     let mut tx = db.begin().await.map_err(db_error)?;
@@ -250,6 +307,23 @@ async fn execute_conversion(
     let amount_out: i128 = parse_amount(quote.try_get("amount_out").map_err(db_error)?)?;
     let fee: i128 = parse_amount(quote.try_get("fee").map_err(db_error)?)?;
 
+    // Daily velocity limit on the source amount, before anything is marked
+    // processing or held. The limit is tracked in USDC minor units, so only
+    // USDC sources are counted here.
+    if asset_in == Asset::Usdc {
+        if let Err(err) = crate::services::flow_limits::check_outflow_velocity(
+            db,
+            user_id_core,
+            Money::from_minor(asset_in, amount_in),
+            state.config.tier_0_daily_limit_minor,
+        )
+        .await
+        {
+            tx.rollback().await.map_err(db_error)?;
+            return Err(err);
+        }
+    }
+
     // ── 2. Mark as processing ─────────────────────────────────────────────────
     sqlx::query("UPDATE conversions SET status = 'processing' WHERE id = $1")
         .bind(req.quote_id)
@@ -271,10 +345,17 @@ async fn execute_conversion(
 
     if let Some(err) = hold_err {
         // Hold failed: mark the conversion failed, return the error.
-        let _ = sqlx::query("UPDATE conversions SET status = 'failed' WHERE id = $1")
+        if let Err(e) = sqlx::query("UPDATE conversions SET status = 'failed' WHERE id = $1")
             .bind(req.quote_id)
             .execute(db)
-            .await;
+            .await
+        {
+            tracing::error!(
+                error = %e,
+                conversion_id = %req.quote_id,
+                "failed to update conversion status to failed"
+            );
+        }
         return Err(map_ledger_error(err));
     }
 
@@ -292,10 +373,21 @@ async fn execute_conversion(
 
     match settle_result {
         Ok(()) => {
-            let _ = sqlx::query("UPDATE conversions SET status = 'completed' WHERE id = $1")
+            if let Err(e) = sqlx::query("UPDATE conversions SET status = 'completed' WHERE id = $1")
                 .bind(req.quote_id)
                 .execute(db)
-                .await;
+                .await
+            {
+                tracing::error!(
+                    error = %e,
+                    conversion_id = %req.quote_id,
+                    "failed to update conversion status to completed"
+                );
+                return Err(ApiError::Internal(anyhow::anyhow!(
+                    "failed to update conversion status for {}: {e}",
+                    req.quote_id
+                )));
+            }
             Ok((
                 StatusCode::CREATED,
                 Json(ExecuteResponse {
@@ -308,14 +400,137 @@ async fn execute_conversion(
         }
         Err(e) => {
             // Release the hold so the funds are not stuck, then fail.
-            let _ = ledger.release_hold(&hold_ref).await;
-            let _ = sqlx::query("UPDATE conversions SET status = 'failed' WHERE id = $1")
-                .bind(req.quote_id)
-                .execute(db)
-                .await;
+            if let Err(release_err) = ledger.release_hold(&hold_ref).await {
+                tracing::error!(
+                    error = %release_err,
+                    conversion_id = %req.quote_id,
+                    "failed to release hold during conversion rollback"
+                );
+            }
+            if let Err(update_err) =
+                sqlx::query("UPDATE conversions SET status = 'failed' WHERE id = $1")
+                    .bind(req.quote_id)
+                    .execute(db)
+                    .await
+            {
+                tracing::error!(
+                    error = %update_err,
+                    conversion_id = %req.quote_id,
+                    "failed to update conversion status to failed"
+                );
+            }
             Err(e)
         }
     }
+}
+
+async fn list_conversions(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<ListResponse>, ApiError> {
+    let user_id = auth.user_id(state.config.jwt_secret.as_bytes())?.as_uuid();
+    let db = state
+        .database
+        .as_ref()
+        .ok_or(ApiError::DatabaseUnavailable)?;
+
+    let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+
+    // Cursor is the `created_at` of the last item on the previous page.
+    let cursor = match query.cursor.as_deref() {
+        Some(c) if !c.is_empty() => Some(
+            chrono::DateTime::parse_from_rfc3339(c)
+                .map_err(|_| ApiError::BadRequest("Invalid cursor.".to_string()))?
+                .with_timezone(&chrono::Utc),
+        ),
+        _ => None,
+    };
+
+    // Fetch one extra row to determine whether a next page exists.
+    let rows = sqlx::query(
+        "SELECT id, asset_in, asset_out, \
+                amount_in::text AS amount_in, \
+                amount_out::text AS amount_out, \
+                fee::text AS fee, \
+                rate::text AS rate, \
+                status, \
+                to_char(created_at AT TIME ZONE 'UTC', \
+                        'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at \
+         FROM conversions \
+         WHERE user_id = $1 \
+           AND ($2::timestamptz IS NULL OR created_at < $2) \
+         ORDER BY created_at DESC \
+         LIMIT $3",
+    )
+    .bind(user_id)
+    .bind(cursor)
+    .bind(limit + 1)
+    .fetch_all(db)
+    .await
+    .map_err(db_error)?;
+
+    let has_more = rows.len() as i64 > limit;
+    let mut items = Vec::with_capacity(rows.len().min(limit as usize));
+    let mut last_created_at: Option<String> = None;
+
+    for row in rows.into_iter().take(limit as usize) {
+        last_created_at = Some(row.try_get("created_at").map_err(db_error)?);
+        items.push(ConversionResponse {
+            id: row.try_get("id").map_err(db_error)?,
+            from_asset: parse_asset(row.try_get("asset_in").map_err(db_error)?)?,
+            to_asset: parse_asset(row.try_get("asset_out").map_err(db_error)?)?,
+            amount_in: row.try_get("amount_in").map_err(db_error)?,
+            amount_out: row.try_get("amount_out").map_err(db_error)?,
+            fee: row.try_get("fee").map_err(db_error)?,
+            rate: row.try_get("rate").map_err(db_error)?,
+            status: row.try_get("status").map_err(db_error)?,
+        });
+    }
+
+    let next_cursor = if has_more { last_created_at } else { None };
+
+    Ok(Json(ListResponse { items, next_cursor }))
+}
+
+async fn get_conversion(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ConversionResponse>, ApiError> {
+    let user_id = auth.user_id(state.config.jwt_secret.as_bytes())?.as_uuid();
+    let db = state
+        .database
+        .as_ref()
+        .ok_or(ApiError::DatabaseUnavailable)?;
+
+    let row = sqlx::query(
+        "SELECT id, asset_in, asset_out, \
+                amount_in::text AS amount_in, \
+                amount_out::text AS amount_out, \
+                fee::text AS fee, \
+                rate::text AS rate, \
+                status \
+         FROM conversions \
+         WHERE id = $1 AND user_id = $2",
+    )
+    .bind(id)
+    .bind(user_id)
+    .fetch_optional(db)
+    .await
+    .map_err(db_error)?
+    .ok_or(ApiError::NotFound)?;
+
+    Ok(Json(ConversionResponse {
+        id: row.try_get("id").map_err(db_error)?,
+        from_asset: parse_asset(row.try_get("asset_in").map_err(db_error)?)?,
+        to_asset: parse_asset(row.try_get("asset_out").map_err(db_error)?)?,
+        amount_in: row.try_get("amount_in").map_err(db_error)?,
+        amount_out: row.try_get("amount_out").map_err(db_error)?,
+        fee: row.try_get("fee").map_err(db_error)?,
+        rate: row.try_get("rate").map_err(db_error)?,
+        status: row.try_get("status").map_err(db_error)?,
+    }))
 }
 
 /// Debits the user's held source and credits their available target in one
@@ -378,6 +593,7 @@ fn parse_amount(s: String) -> Result<i128, ApiError> {
 }
 
 fn db_error(error: sqlx::Error) -> ApiError {
+    tracing::error!(error = %error, "database error in convert route");
     ApiError::Internal(anyhow::anyhow!("convert database error: {error}"))
 }
 

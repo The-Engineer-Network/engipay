@@ -14,12 +14,15 @@
 use std::sync::Arc;
 
 use axum::Router;
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 
+pub mod balances;
 pub mod create_wallet;
 pub mod estimate_fee;
+pub mod transaction_status;
 
 use crate::routes::estimate_fee::FeeOracle;
 
@@ -34,6 +37,12 @@ pub struct ChainHttpState {
     /// `None` means no credential is required — only acceptable when the
     /// listener is verified to be loopback-only before the server starts.
     pub internal_token: Option<Arc<str>>,
+    /// Optional database pool used by `/ready` to verify DB connectivity.
+    pub db: Option<sqlx::PgPool>,
+    /// Optional Stellar client for `/internal/transactions/stellar/{hash}`.
+    pub stellar: Option<std::sync::Arc<crate::stellar::StellarClient>>,
+    /// Optional state for `GET /internal/balances`.
+    pub balances: Option<balances::BalancesState>,
 }
 
 impl ChainHttpState {
@@ -41,6 +50,9 @@ impl ChainHttpState {
         Self {
             fees,
             internal_token: None,
+            db: None,
+            stellar: None,
+            balances: None,
         }
     }
 
@@ -48,6 +60,24 @@ impl ChainHttpState {
     /// carry a matching `X-Internal-Token` header, compared in constant time.
     pub fn with_token(mut self, token: impl Into<Arc<str>>) -> Self {
         self.internal_token = Some(token.into());
+        self
+    }
+
+    /// Attach a database pool so `/ready` can verify connectivity.
+    pub fn with_db(mut self, pool: sqlx::PgPool) -> Self {
+        self.db = Some(pool);
+        self
+    }
+
+    /// Attach a Stellar client for transaction status lookups.
+    pub fn with_stellar(mut self, client: crate::stellar::StellarClient) -> Self {
+        self.stellar = Some(std::sync::Arc::new(client));
+        self
+    }
+
+    /// Attach custody-balance state so `GET /internal/balances` works.
+    pub fn with_balances(mut self, state: balances::BalancesState) -> Self {
+        self.balances = Some(state);
         self
     }
 }
@@ -94,6 +124,23 @@ async fn auth(
         }
     }
     next.run(request).await
+}
+
+// ── Health handlers ───────────────────────────────────────────────────────────
+
+async fn live_handler() -> impl IntoResponse {
+    StatusCode::OK
+}
+
+async fn ready_handler(State(state): State<ChainHttpState>) -> impl IntoResponse {
+    if let Some(pool) = &state.db {
+        match sqlx::query("SELECT 1").execute(pool).await {
+            Ok(_) => StatusCode::OK,
+            Err(_) => StatusCode::SERVICE_UNAVAILABLE,
+        }
+    } else {
+        StatusCode::OK
+    }
 }
 
 // ── Metrics handler ───────────────────────────────────────────────────────────
@@ -154,14 +201,37 @@ pub fn router(fees: Arc<dyn FeeOracle>) -> Router {
 /// set.
 pub fn router_with_state(state: ChainHttpState) -> Router {
     Router::new()
+        .route("/live", get(live_handler))
         .route("/metrics", get(metrics_handler))
+        .merge(health_router(state.clone()))
         .merge(internal(state))
+}
+
+fn health_router(state: ChainHttpState) -> Router {
+    Router::new()
+        .route("/ready", get(ready_handler))
+        .with_state(state)
 }
 
 /// Routes only the API service may call.
 fn internal(state: ChainHttpState) -> Router {
+    let tx_state = transaction_status::TransactionStatusState {
+        stellar: state.stellar.clone(),
+    };
+    let balances_state = state
+        .balances
+        .clone()
+        .unwrap_or_else(balances::BalancesState::new);
     Router::new()
         .route("/internal/estimate-fee", post(estimate_fee::estimate_fee))
+        .route(
+            "/internal/transactions/:chain/:hash",
+            get(transaction_status::get_transaction_status).with_state(tx_state),
+        )
+        .route(
+            "/internal/balances",
+            get(balances::get_balances).with_state(balances_state),
+        )
         .merge(create_wallet::routes())
         .layer(axum::middleware::from_fn_with_state(state.clone(), auth))
         .layer(axum::middleware::from_fn(track_request_metrics))
@@ -289,5 +359,50 @@ mod tests {
         let app = router_with_state(state);
         let status = post_estimate_fee(app, Some("correct-secret")).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn balances_requires_token_when_configured() {
+        let state = ChainHttpState::new(Arc::new(FakeStellarOracle))
+            .with_token("secret")
+            .with_balances(balances::BalancesState::new());
+        let app = router_with_state(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/internal/balances")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn balances_with_no_clients_returns_empty_list() {
+        let state = ChainHttpState::new(Arc::new(FakeStellarOracle))
+            .with_token("secret")
+            .with_balances(balances::BalancesState::new());
+        let app = router_with_state(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/internal/balances")
+                    .header("x-internal-token", "secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["balances"], serde_json::json!([]));
+        assert_eq!(body["errors"], serde_json::json!([]));
     }
 }

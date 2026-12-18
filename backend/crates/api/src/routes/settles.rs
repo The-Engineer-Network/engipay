@@ -1,10 +1,11 @@
 //! POST /v1/settles — settle a hold using a previously issued quote.
 //!
-//! The client must:
+//! A user must:
 //!   1. Call `POST /v1/quotes` to lock in a fee.
 //!   2. Call `POST /v1/settles` with the `hold_reference` and `quote_id`.
 //!
 //! This endpoint:
+//!   * Requires `AuthUser` and verifies that the quote belongs to the caller.
 //!   * Looks up the quote in the database and verifies it has not expired.
 //!   * Verifies the quote's `schedule_version` still exists and is unchanged
 //!     (always true because `fee_schedules` is append-only, but the JOIN makes
@@ -24,6 +25,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::error::ApiError;
+use crate::routes::auth::AuthUser;
 
 pub fn routes() -> Router<AppState> {
     Router::new().route("/settles", post(settle_hold))
@@ -62,12 +64,16 @@ struct QuoteRow {
     fee_minor: String,
     schedule_version: Uuid,
     expires_at: chrono::DateTime<chrono::Utc>,
+    user_id: Option<Uuid>,
 }
 
 async fn settle_hold(
+    auth: AuthUser,
     State(state): State<AppState>,
     Json(req): Json<SettleRequest>,
 ) -> Result<Json<SettleResponse>, ApiError> {
+    let user_id = auth.user_id(state.config.jwt_secret.as_bytes())?.as_uuid();
+
     let pool = state
         .database
         .as_ref()
@@ -111,7 +117,8 @@ async fn settle_hold(
     let quote: QuoteRow = sqlx::query_as(
         "SELECT q.fee_minor::TEXT AS fee_minor,
                 q.schedule_version,
-                q.expires_at
+                q.expires_at,
+                q.user_id
          FROM   quotes q
          JOIN   fee_schedules fs ON fs.id = q.schedule_version
          WHERE  q.id = $1",
@@ -121,6 +128,10 @@ async fn settle_hold(
     .await
     .map_err(|e| ApiError::Internal(anyhow::anyhow!(e)))?
     .ok_or_else(|| ApiError::BadRequest(format!("quote {} not found", req.quote_id)))?;
+
+    if quote.user_id != Some(user_id) {
+        return Err(ApiError::Forbidden);
+    }
 
     let now = chrono::Utc::now();
     if now > quote.expires_at {

@@ -14,12 +14,15 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use engipay_core::{Asset, Money};
+
 use crate::AppState;
 use crate::error::ApiError;
 use crate::routes::auth::AuthUser;
 
 /// Request to start a Naira deposit (NGN -> USDC).
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StartDepositRequest {
     /// Amount in Naira (e.g., "10000").
     pub amount: String,
@@ -62,6 +65,7 @@ pub struct AnchorTransactionStatus {
 
 /// Request to start a Naira withdrawal (USDC -> NGN).
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StartWithdrawalRequest {
     /// Amount in USDC to withdraw (e.g. "50.00").
     pub amount: String,
@@ -105,13 +109,17 @@ pub async fn start_deposit(
 ) -> Result<impl IntoResponse, ApiError> {
     let user_id = auth.user_id(state.config.jwt_secret.as_bytes())?;
 
-    // Validate amount
-    let amt: f64 = request
-        .amount
-        .trim()
-        .parse()
-        .map_err(|_| ApiError::BadRequest("invalid deposit amount".to_owned()))?;
-    if amt <= 0.0 {
+    // Check if user's account is frozen
+    let pool = state
+        .database
+        .as_ref()
+        .ok_or(ApiError::DatabaseUnavailable)?;
+    crate::services::frozen::ensure_not_frozen(pool, user_id.as_uuid()).await?;
+
+    // Validate amount: parse with exact decimal arithmetic, reject too-precise amounts
+    let parsed_amt = Money::parse(Asset::Usdc, request.amount.trim())
+        .map_err(|e| ApiError::BadRequest(format!("invalid deposit amount: {e}")))?;
+    if !parsed_amt.is_positive() {
         return Err(ApiError::BadRequest(
             "deposit amount must be positive".to_owned(),
         ));
@@ -215,6 +223,13 @@ pub async fn start_withdrawal(
 ) -> Result<impl IntoResponse, ApiError> {
     let user_id = auth.user_id(state.config.jwt_secret.as_bytes())?;
 
+    // Check if user's account is frozen
+    let pool = state
+        .database
+        .as_ref()
+        .ok_or(ApiError::DatabaseUnavailable)?;
+    crate::services::frozen::ensure_not_frozen(pool, user_id.as_uuid()).await?;
+
     // Validate bank account: 10 digits NUBAN
     let account = request.bank_account.trim();
     if account.len() != 10 || !account.chars().all(|c| c.is_ascii_digit()) {
@@ -229,13 +244,10 @@ pub async fn start_withdrawal(
         return Err(ApiError::BadRequest("invalid bank_code".to_owned()));
     }
 
-    // Validate amount
-    let amt: f64 = request
-        .amount
-        .trim()
-        .parse()
-        .map_err(|_| ApiError::BadRequest("invalid withdrawal amount".to_owned()))?;
-    if amt <= 0.0 {
+    // Validate amount: parse with exact decimal arithmetic, reject too-precise amounts
+    let parsed_amt = Money::parse(Asset::Usdc, request.amount.trim())
+        .map_err(|e| ApiError::BadRequest(format!("invalid withdrawal amount: {e}")))?;
+    if !parsed_amt.is_positive() {
         return Err(ApiError::BadRequest(
             "withdrawal amount must be positive".to_owned(),
         ));
@@ -547,6 +559,19 @@ async fn fetch_anchor_transaction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn amount_finer_than_usdc_precision_is_rejected() {
+        // USDC has 7 decimal places; 8 decimals must be refused with an error,
+        // not silently rounded to a different amount.
+        let err = Money::parse(Asset::Usdc, "0.00000001").unwrap_err();
+        assert!(
+            matches!(err, engipay_core::MoneyError::TooPrecise { .. }),
+            "expected TooPrecise, got {err:?}"
+        );
+        // 7 decimal places is the maximum and must be accepted.
+        assert!(Money::parse(Asset::Usdc, "0.0000001").is_ok());
+    }
 
     #[test]
     fn deposit_request_deserializes() {

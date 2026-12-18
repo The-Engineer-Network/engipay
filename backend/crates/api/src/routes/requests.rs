@@ -85,6 +85,8 @@ pub async fn create_payment_request(
         .clone()
         .ok_or(ApiError::DatabaseUnavailable)?;
 
+    crate::services::frozen::ensure_not_frozen(&pool, user_id.as_uuid()).await?;
+
     let asset_str = payload.asset.trim().to_uppercase();
     let asset: Asset = asset_str
         .parse()
