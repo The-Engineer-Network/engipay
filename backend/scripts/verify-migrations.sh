@@ -16,9 +16,55 @@
 #
 # Usage:
 #   cd backend && ./scripts/verify-migrations.sh
+#   cd backend && ./scripts/verify-migrations.sh --check-prefixes
 #
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+# Reject migration files that share a numeric prefix (normalized so leading
+# zeros such as 02 and 0002 are still caught as duplicates).
+check_unique_prefixes() {
+  local duplicates
+  duplicates=$(
+    for f in migrations/*.sql; do
+      [ -f "$f" ] || continue
+      base=$(basename "$f")
+      if [[ ! "$base" =~ ^([0-9]+)_ ]]; then
+        echo "FAIL: migration file does not start with '<digits>_': $base" >&2
+        exit 1
+      fi
+      raw="${BASH_REMATCH[1]}"
+      norm=$(printf '%s' "$raw" | sed 's/^0*//')
+      [ -n "$norm" ] || norm="0"
+      printf '%s\t%s\n' "$norm" "$base"
+    done \
+    | sort -k1,1n -k2,2 \
+    | awk -F'\t' '
+        { files[$1] = ($1 in files ? files[$1] "\n    " $2 : "    " $2); count[$1]++ }
+        END {
+          found = 0
+          for (v in count) {
+            if (count[v] > 1) {
+              if (!found) {
+                print "FAIL: migration files share a numeric prefix:" > "/dev/stderr"
+                found = 1
+              }
+              printf "  version %s:\n%s\n", v, files[v] > "/dev/stderr"
+            }
+          }
+          if (found) exit 1
+        }
+      '
+  ) || exit 1
+  echo "All migration versions are unique."
+}
+
+if [ "${1:-}" = "--check-prefixes" ]; then
+  check_unique_prefixes
+  exit 0
+fi
+
+check_unique_prefixes
 
 db="engipay_migrations_verify_$$"
 psql_cmd() { docker compose exec -T postgres psql -U "${POSTGRES_USER:-engipay}" -q "$@"; }
