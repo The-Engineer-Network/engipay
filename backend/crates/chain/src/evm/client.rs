@@ -205,6 +205,60 @@ impl BaseClient {
         })
     }
 
+    /// Returns the ETH and USDC custody balances across all configured addresses.
+    ///
+    /// For each address:
+    ///   - ETH: `eth_getBalance(addr, "latest")` → wei (i128)
+    ///   - USDC: `eth_call` on the canonical USDC contract's `balanceOf(addr)` → 6-decimal units
+    ///
+    /// Any RPC failure propagates immediately as [`ChainError::Unavailable`]:
+    /// the reconciliation worker treats this as a failed run rather than
+    /// recording a spurious zero balance.
+    pub async fn custody_balances(&self) -> Result<Vec<(engipay_core::Asset, i128)>, ChainError> {
+        use engipay_core::Asset;
+
+        let mut total_eth: i128 = 0;
+        let mut total_usdc: i128 = 0;
+
+        for addr in self.deposit_addresses.iter() {
+            // ETH balance.
+            let eth_hex: String = self.rpc("eth_getBalance", json!([addr, "latest"])).await?;
+            let eth_wei = super::parse_quantity(&eth_hex).ok_or_else(|| {
+                ChainError::Unavailable(format!("eth_getBalance returned invalid hex: {eth_hex}"))
+            })?;
+            total_eth = total_eth
+                .checked_add(eth_wei)
+                .ok_or_else(|| ChainError::Unavailable("ETH balance overflow".into()))?;
+
+            // USDC balance via ERC-20 balanceOf(addr).
+            // balanceOf selector: keccak256("balanceOf(address)")[0..4] = 0x70a08231
+            let padded = format!("0x{:0>64}", addr.trim_start_matches("0x"));
+            let call_data = format!("0x70a08231{}", &padded[2..]);
+            let usdc_hex: String = self
+                .rpc(
+                    "eth_call",
+                    json!([
+                        {
+                            "to": self.network.usdc_contract(),
+                            "data": call_data,
+                        },
+                        "latest"
+                    ]),
+                )
+                .await?;
+            let usdc_units = super::parse_quantity(&usdc_hex).ok_or_else(|| {
+                ChainError::Unavailable(format!(
+                    "eth_call balanceOf returned invalid hex: {usdc_hex}"
+                ))
+            })?;
+            total_usdc = total_usdc
+                .checked_add(usdc_units)
+                .ok_or_else(|| ChainError::Unavailable("USDC balance overflow".into()))?;
+        }
+
+        Ok(vec![(Asset::Eth, total_eth), (Asset::Usdc, total_usdc)])
+    }
+
     /// Fetches the latest finalized block number via `eth_getBlockByNumber("finalized", false)`.
     async fn fetch_latest_finalized(&self) -> Result<u64, ChainError> {
         #[derive(Deserialize)]

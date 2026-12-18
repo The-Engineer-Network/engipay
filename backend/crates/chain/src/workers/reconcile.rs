@@ -1,12 +1,18 @@
-//! Daily ledger reconciliation against on-chain Stellar custody balances.
+//! Daily ledger reconciliation against on-chain custody balances (Stellar and Base).
 //!
 //! Each run:
-//!   1. Fetches the custody account's current balances from Horizon.
+//!   1. Fetches the custody account's current balances from each configured chain.
 //!   2. Queries `ledger_postings` for the total user liability per asset.
 //!   3. Computes `discrepancy = custody_balance - ledger_liability`.
 //!   4. Persists the result in `reconciliation_runs`.
 //!   5. Logs at `error!` if the discrepancy is negative (shortfall) or exceeds
 //!      the configured surplus tolerance, so alert pipelines can fire.
+//!
+//! Base is included when a [`BaseClient`] is supplied to [`ReconcileWorker::with_base`].
+//! ETH and USDC balances are summed across all custody and hot-wallet addresses
+//! configured in the client.  A temporarily unreachable Base RPC is treated as
+//! a **failed run** (the whole tick returns an error), not a zero balance —
+//! recording a spurious zero would create a false shortfall alert.
 //!
 //! The worker follows the same `run()` + `tick()` pattern as
 //! [`super::withdrawal::WithdrawalWorker`] and uses a [`CancellationToken`] for
@@ -20,6 +26,7 @@ use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
+use crate::evm::BaseClient;
 use crate::stellar::StellarClient;
 
 /// Default reconciliation interval — once every 24 hours.
@@ -33,13 +40,14 @@ pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// A shortfall (negative discrepancy) always triggers an `error!` regardless
 /// of this value.
 const DEFAULT_SURPLUS_TOLERANCE: i128 = 0;
+
 /// The result of a single reconciliation pass for one asset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetReport {
     pub asset: Asset,
     /// What the ledger says EngiPay owes users (sum of all user postings).
     pub ledger_liability: i128,
-    /// What Horizon reports the custody account holds.
+    /// What the chain reports the custody account(s) hold.
     pub custody_balance: i128,
     /// `custody_balance - ledger_liability`. Negative = shortfall.
     pub discrepancy: i128,
@@ -66,11 +74,14 @@ pub enum ReconcileError {
     Chain(#[from] crate::ChainError),
 }
 
-/// Reconciles the ledger against on-chain Stellar custody balances on a
-/// configurable interval.
+/// Reconciles the ledger against on-chain custody balances on a configurable
+/// interval.  Stellar is always included; Base ETH and USDC are added when a
+/// [`BaseClient`] is supplied via [`Self::with_base`].
 pub struct ReconcileWorker {
     store: PostgresLedgerStore,
     stellar: StellarClient,
+    /// Optional Base client — when present, ETH and USDC are reconciled.
+    base: Option<BaseClient>,
     surplus_tolerance: i128,
 }
 
@@ -83,8 +94,15 @@ impl ReconcileWorker {
         Self {
             store: PostgresLedgerStore::new(pool),
             stellar,
+            base: None,
             surplus_tolerance,
         }
+    }
+
+    /// Attaches a Base client so ETH and USDC are included in every run.
+    pub fn with_base(mut self, client: BaseClient) -> Self {
+        self.base = Some(client);
+        self
     }
 
     /// Runs reconciliation on `interval` until `shutdown` fires.
@@ -117,14 +135,27 @@ impl ReconcileWorker {
         }
     }
 
-    /// Runs one full reconciliation pass.
+    /// Runs one full reconciliation pass across all configured chains.
     ///
-    /// Fetches Stellar custody balances and ledger liabilities, persists each
-    /// result, and emits structured alert logs for any discrepancy outside
-    /// tolerance.
+    /// Fetches custody balances from Stellar (and Base when configured), queries
+    /// ledger liabilities, persists each result, and emits structured alert logs
+    /// for any discrepancy outside tolerance.
+    ///
+    /// A temporarily unreachable RPC on any chain causes the whole tick to fail
+    /// and return an error — no partial run is recorded.
     pub async fn tick(&self) -> Result<Vec<AssetReport>, ReconcileError> {
         // --- 1. Fetch on-chain custody balances ---
-        let chain_balances = self.stellar.custody_balances().await?;
+
+        // Collect Stellar balances (XLM + USDC on Stellar).
+        let stellar_balances = self.stellar.custody_balances().await?;
+
+        // Collect Base balances (ETH + USDC on Base) when a client is configured.
+        // A failed Base RPC propagates as an error — we never record a zero.
+        let base_balances: Vec<(Asset, i128)> = if let Some(ref base) = self.base {
+            base.custody_balances().await?
+        } else {
+            vec![]
+        };
 
         // --- 2. Fetch ledger liabilities ---
         let liabilities = self.store.total_liability_by_asset().await?;
@@ -133,19 +164,30 @@ impl ReconcileWorker {
         let mut liability_map: std::collections::HashMap<Asset, i128> =
             liabilities.into_iter().collect();
 
-        // Build a lookup: asset → on-chain balance
+        // Merge on-chain balances: each asset gets the sum across all chains
+        // it appears on (USDC can appear on both Stellar and Base).
         let mut chain_map: std::collections::HashMap<Asset, i128> =
-            chain_balances.into_iter().collect();
+            std::collections::HashMap::new();
+        for (asset, amount) in stellar_balances.into_iter().chain(base_balances) {
+            let entry = chain_map.entry(asset).or_insert(0);
+            *entry = entry.checked_add(amount).ok_or_else(|| {
+                crate::ChainError::Unavailable(format!("custody balance overflow for {asset}"))
+            })?;
+        }
 
-        // Union of all assets seen from either source (Stellar assets only).
-        let stellar_assets: Vec<Asset> = Asset::ALL
+        // Determine the set of assets to reconcile: all assets that appear on
+        // at least one configured chain.
+        let assets_to_reconcile: Vec<Asset> = Asset::ALL
             .into_iter()
-            .filter(|a| a.is_on(engipay_core::Chain::Stellar))
+            .filter(|a| {
+                a.is_on(engipay_core::Chain::Stellar)
+                    || (self.base.is_some() && a.is_on(engipay_core::Chain::Base))
+            })
             .collect();
 
-        let mut reports = Vec::with_capacity(stellar_assets.len());
+        let mut reports = Vec::with_capacity(assets_to_reconcile.len());
 
-        for asset in stellar_assets {
+        for asset in assets_to_reconcile {
             let ledger_liability = liability_map.remove(&asset).unwrap_or(0);
             let custody_balance = chain_map.remove(&asset).unwrap_or(0);
 
@@ -215,5 +257,142 @@ mod tests {
     fn asset_report_balanced() {
         let r = AssetReport::new(Asset::Xlm, 9_999, 9_999);
         assert_eq!(r.discrepancy, 0);
+    }
+
+    // Tests that use a live database are behind the `integration` feature so
+    // the unit-test suite (which has no Postgres) can still run.  The mocked-
+    // RPC tests below run with `cargo test --workspace` and no database needed.
+
+    // ── Mocked-RPC reconciliation tests ──────────────────────────────────────
+
+    /// Helper: build a [`BaseClient`] pointing at a mock server, watching `addr`.
+    fn base_client_for(server_uri: &str, addr: &str) -> BaseClient {
+        BaseClient::new(
+            crate::evm::BaseNetwork::Mainnet,
+            server_uri,
+            &[addr.to_owned()],
+        )
+        .unwrap()
+    }
+
+    /// Mounts an `eth_getBalance` mock response on the wiremock server.
+    async fn mount_eth_balance(server: &wiremock::MockServer, addr: &str, balance_hex: &str) {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .and(body_partial_json(serde_json::json!({
+                "method": "eth_getBalance",
+                "params": [addr, "latest"]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "result": balance_hex
+            })))
+            .mount(server)
+            .await;
+    }
+
+    /// Mounts an `eth_call` (balanceOf) mock response.
+    async fn mount_usdc_balance(server: &wiremock::MockServer, balance_hex: &str) {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .and(body_partial_json(
+                serde_json::json!({ "method": "eth_call" }),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "result": balance_hex
+            })))
+            .mount(server)
+            .await;
+    }
+
+    /// Mounts an `eth_call` that returns a JSON-RPC error — simulates a
+    /// temporarily unreachable or broken RPC.
+    async fn mount_usdc_balance_error(server: &wiremock::MockServer) {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .and(body_partial_json(
+                serde_json::json!({ "method": "eth_call" }),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jsonrpc": "2.0", "id": 1,
+                "error": { "code": -32000, "message": "execution reverted" }
+            })))
+            .mount(server)
+            .await;
+    }
+
+    /// An unreachable Base RPC must propagate as an error so the run is
+    /// marked failed rather than recording a spurious zero balance.
+    #[tokio::test]
+    async fn unreachable_base_rpc_is_a_failed_run_not_zero() {
+        let server = wiremock::MockServer::start().await;
+        let addr = "0xaaaa000000000000000000000000000000000001";
+
+        // ETH balance succeeds, but USDC call fails.
+        mount_eth_balance(&server, addr, "0x0").await;
+        mount_usdc_balance_error(&server).await;
+
+        let client = base_client_for(&server.uri(), addr);
+        let result = client.custody_balances().await;
+        assert!(
+            result.is_err(),
+            "a failed RPC should be an error, not Ok(zero)"
+        );
+    }
+
+    /// When Base balances are present and the ledger shows a lower liability,
+    /// the discrepancy must be computed correctly and be positive (surplus).
+    #[tokio::test]
+    async fn base_discrepancy_is_reported_correctly() {
+        let server = wiremock::MockServer::start().await;
+        let addr = "0xbbbb000000000000000000000000000000000002";
+
+        // 1 ETH on-chain (1e18 wei), 500 USDC (500_000_000 units at 6 decimals).
+        mount_eth_balance(&server, addr, "0xde0b6b3a7640000").await;
+        // 500 USDC = 0x1DCD6500 in hex (500_000_000 decimal).
+        mount_usdc_balance(
+            &server,
+            "0x000000000000000000000000000000000000000000000000000000001dcd6500",
+        )
+        .await;
+
+        let client = base_client_for(&server.uri(), addr);
+        let balances = client.custody_balances().await.unwrap();
+
+        // Find ETH and USDC entries.
+        let eth_balance = balances
+            .iter()
+            .find(|(a, _)| *a == Asset::Eth)
+            .map(|(_, b)| *b)
+            .unwrap();
+        let usdc_balance = balances
+            .iter()
+            .find(|(a, _)| *a == Asset::Usdc)
+            .map(|(_, b)| *b)
+            .unwrap();
+
+        assert_eq!(eth_balance, 1_000_000_000_000_000_000i128, "1 ETH in wei");
+        assert_eq!(usdc_balance, 500_000_000i128, "500 USDC in 6-decimal units");
+
+        // Now check AssetReport discrepancy logic using a lower liability.
+        let eth_report = AssetReport::new(Asset::Eth, 900_000_000_000_000_000, eth_balance);
+        assert_eq!(
+            eth_report.discrepancy, 100_000_000_000_000_000,
+            "surplus of 0.1 ETH"
+        );
+
+        let usdc_report = AssetReport::new(Asset::Usdc, 600_000_000, usdc_balance);
+        assert_eq!(
+            usdc_report.discrepancy, -100_000_000,
+            "shortfall of 100 USDC"
+        );
     }
 }

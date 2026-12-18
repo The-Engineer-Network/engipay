@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use engipay_chain::deposit_creditor::DepositCreditor;
+use engipay_chain::evm::{BaseClient, BaseNetwork};
 use engipay_chain::routes;
 use engipay_chain::routes::ChainHttpState;
 use engipay_chain::routes::estimate_fee::FeeQuotes;
@@ -152,6 +153,25 @@ fn stellar_client() -> anyhow::Result<Option<StellarClient>> {
         &custody,
     )?;
     Ok(Some(StellarClient::new(config)?))
+}
+
+/// Builds a Base client from `BASE_RPC_URL` and `BASE_CUSTODY_ADDRESS` when
+/// both are set.  Returns `None` if either variable is absent so callers can
+/// decide whether to proceed without Base.
+fn base_client() -> anyhow::Result<Option<BaseClient>> {
+    let (Ok(rpc_url), Ok(custody)) = (env::var("BASE_RPC_URL"), env::var("BASE_CUSTODY_ADDRESS"))
+    else {
+        return Ok(None);
+    };
+
+    let network_name = env::var("BASE_NETWORK").unwrap_or_else(|_| "mainnet".to_owned());
+    let network = BaseNetwork::from_name(&network_name).with_context(|| {
+        format!("BASE_NETWORK must be mainnet or sepolia, got {network_name:?}")
+    })?;
+
+    let client = BaseClient::new(network, rpc_url, &[custody])
+        .context("could not build Base client for reconciliation")?;
+    Ok(Some(client))
 }
 
 /// Builds a database pool from `DATABASE_URL` if it is set. Returns `None`
@@ -319,7 +339,15 @@ async fn watch() -> anyhow::Result<()> {
         // Build a fresh StellarClient for the reconciler (StellarClient is not
         // Clone, and the deposit watcher needs its own to avoid shared state).
         if let Ok(Some(reconcile_stellar)) = stellar_client() {
-            let worker = ReconcileWorker::new(p.clone(), reconcile_stellar);
+            let mut worker = ReconcileWorker::new(p.clone(), reconcile_stellar);
+
+            // Attach a Base client when BASE_RPC_URL + BASE_CUSTODY_ADDRESS
+            // are configured so ETH and USDC are reconciled alongside Stellar.
+            if let Ok(Some(reconcile_base)) = base_client() {
+                worker = worker.with_base(reconcile_base);
+                info!("reconciliation worker: Base ETH and USDC included");
+            }
+
             let token = reconcile_shutdown.clone();
             tokio::spawn(async move {
                 worker.run(reconcile_interval, token).await;
