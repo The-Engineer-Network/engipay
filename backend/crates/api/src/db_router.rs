@@ -7,7 +7,7 @@
 /// - If the replica is unavailable, always fall back to primary.
 /// - Track replica lag to make routing decisions.
 use std::future::Future;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use sqlx::PgPool;
 use tracing::{info, instrument, warn};
@@ -38,8 +38,6 @@ pub struct DatabaseRouter {
     replica_pool: Option<PgPool>,
     /// Current replica status (availability and lag).
     replica_status: ReplicaStatus,
-    /// How long to wait before checking replica status again.
-    status_check_interval: Duration,
 }
 
 impl DatabaseRouter {
@@ -54,7 +52,6 @@ impl DatabaseRouter {
                 lag_seconds: None,
                 last_checked: now,
             },
-            status_check_interval: Duration::from_secs(30),
         }
     }
 
@@ -68,12 +65,14 @@ impl DatabaseRouter {
             // and measure lag if possible
             match self.check_replica_availability(pool).await {
                 Ok(status) => {
+                    let available = status.available;
+                    let lag_seconds = status.lag_seconds;
                     self.replica_status = status;
                     info!(
                         "Replica status checked in {:?}. Available: {}, Lag: {:?}s",
                         start.elapsed(),
-                        status.available,
-                        status.lag_seconds
+                        available,
+                        lag_seconds
                     );
                 }
                 Err(e) => {
@@ -199,7 +198,7 @@ impl DatabaseRouter {
         })
     }
 
-    async fn try_measure_lag(&self, pool: &PgPool) -> Option<f64> {
+    async fn try_measure_lag(&self, _pool: &PgPool) -> Option<f64> {
         // Try to get replication slot info or commit timestamps
         // This is PostgreSQL-specific and may not be available in all setups
         // For now, we'll try to get the latest transaction timestamp
