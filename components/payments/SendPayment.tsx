@@ -196,16 +196,23 @@ export function SendPayment({
         title: "Transaction submitted",
         description: "Waiting for it to confirm on-chain.",
       })
-    } catch (error: any) {
+    } catch (error: unknown) {
       // Wallets throw on user rejection; that is not an error worth alarming about.
+      const details =
+        error && typeof error === "object"
+          ? (error as { name?: unknown; message?: unknown; shortMessage?: unknown })
+          : {}
+      const name = typeof details.name === "string" ? details.name : ""
+      const message = typeof details.message === "string" ? details.message : ""
+      const shortMessage =
+        typeof details.shortMessage === "string" ? details.shortMessage : ""
       const rejected =
-        error?.name === "UserRejectedRequestError" ||
-        /user rejected|denied/i.test(error?.message ?? "")
+        name === "UserRejectedRequestError" || /user rejected|denied/i.test(message)
       toast({
         title: rejected ? "Transaction cancelled" : "Payment failed",
         description: rejected
           ? "You rejected the request in your wallet."
-          : error?.shortMessage || error?.message || "Something went wrong.",
+          : shortMessage || message || "Something went wrong.",
         variant: "destructive",
       })
     }

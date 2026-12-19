@@ -74,8 +74,15 @@ function setup(source: unknown, destination?: unknown) {
 }
 
 function decode(xdr: string) {
+  type DecodedOperation = {
+    type?: string
+    destination?: string
+    amount?: string
+    asset: { code?: string; issuer?: string; isNative(): boolean }
+  }
+
   return TransactionBuilder.fromXDR(xdr, TESTNET) as ReturnType<typeof TransactionBuilder.fromXDR> & {
-    operations: Array<Record<string, any>>
+    operations: Array<DecodedOperation>
     memo: Memo
   }
 }

@@ -96,9 +96,13 @@ The hooks never run `npm install` or build steps, so they are safe to keep enabl
 
 Run what CI runs. A pull request that fails CI is not reviewed until it passes.
 
+The `Web app` CI job is a required status check. Its typecheck, lint, unit-test,
+and build steps must each pass before a pull request can be merged.
+
 ```bash
 # Web app
 npm run typecheck
+npm run lint
 npm test
 npm run build
 

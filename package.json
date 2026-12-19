@@ -20,6 +20,12 @@
     "test": "node --experimental-strip-types --no-warnings --test \"lib/**/*.test.ts\"",
     "test:e2e": "playwright test"
   },
+  "eslintConfig": {
+    "extends": [
+      "next/core-web-vitals",
+      "next/typescript"
+    ]
+  },
   "dependencies": {
     "@radix-ui/react-accordion": "1.2.2",
     "@radix-ui/react-dialog": "1.1.4",
@@ -62,6 +68,8 @@
     "@types/qrcode": "^1.5.6",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
+    "eslint": "^8.57.1",
+    "eslint-config-next": "^15.5.25",
     "postcss": "^8.5.28",
     "tailwindcss": "^3.4.1",
     "typescript": "^5"
