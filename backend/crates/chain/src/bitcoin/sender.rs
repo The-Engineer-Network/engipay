@@ -481,7 +481,11 @@ impl<S: BitcoinSigner> BitcoinWithdrawalSender<S> {
             .await
             .map_err(|e| BitcoinSenderError::RpcError(e.to_string()))?;
 
-        let Some(tx_height) = tx_resp.status.block_height.filter(|_| tx_resp.status.confirmed) else {
+        let Some(tx_height) = tx_resp
+            .status
+            .block_height
+            .filter(|_| tx_resp.status.confirmed)
+        else {
             return Ok(false);
         };
 
@@ -499,7 +503,10 @@ impl<S: BitcoinSigner> BitcoinWithdrawalSender<S> {
             .parse::<u64>()
             .map_err(|e| BitcoinSenderError::RpcError(format!("unexpected tip response: {e}")))?;
 
-        Ok(super::confirmations::is_bitcoin_confirmed(tx_height, current_height))
+        Ok(super::confirmations::is_bitcoin_confirmed(
+            tx_height,
+            current_height,
+        ))
     }
 }
 
@@ -661,7 +668,10 @@ mod tests {
             .unwrap()
             .with_utxos(utxos);
 
-        let config = SenderConfig::new("tb1qchange...".to_owned(), "https://blockstream.info/testnet/api".to_owned());
+        let config = SenderConfig::new(
+            "tb1qchange...".to_owned(),
+            "https://blockstream.info/testnet/api".to_owned(),
+        );
         let sender = BitcoinWithdrawalSender::new(signer, config);
 
         let request = WithdrawalRequest::new(
@@ -681,7 +691,9 @@ mod tests {
 
     // ── is_confirmed ─────────────────────────────────────────────────────────
 
-    async fn make_sender_with_esplora(esplora_url: &str) -> BitcoinWithdrawalSender<LocalTestSigner> {
+    async fn make_sender_with_esplora(
+        esplora_url: &str,
+    ) -> BitcoinWithdrawalSender<LocalTestSigner> {
         let signer = LocalTestSigner::new(BitcoinNetwork::Testnet).unwrap();
         let config = SenderConfig::new("tb1qchange...".to_owned(), esplora_url.to_owned());
         BitcoinWithdrawalSender::new(signer, config)
@@ -777,7 +789,10 @@ mod tests {
             .unwrap()
             .with_utxos(utxos);
 
-        let config = SenderConfig::new("tb1qchange...".to_owned(), "https://blockstream.info/testnet/api".to_owned());
+        let config = SenderConfig::new(
+            "tb1qchange...".to_owned(),
+            "https://blockstream.info/testnet/api".to_owned(),
+        );
         let sender = BitcoinWithdrawalSender::new(signer, config);
 
         let request = WithdrawalRequest::new(

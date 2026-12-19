@@ -54,7 +54,11 @@ async fn fund_user(pool: &sqlx::PgPool, user_id: Uuid) {
     let ledger = PostgresLedgerStore::new(pool.clone());
     let uid = UserId::from_uuid(user_id);
     ledger
-        .deposit(uid, Money::from_minor(Asset::Usdc, 100_000_000), &format!("test-fund-{}", user_id))
+        .deposit(
+            uid,
+            Money::from_minor(Asset::Usdc, 100_000_000),
+            &format!("test-fund-{}", user_id),
+        )
         .await
         .unwrap();
 }
@@ -101,7 +105,10 @@ async fn frozen_account_cannot_transfer() {
         json!({ "destination": "GDEST...", "asset": "USDC", "amount": "1000000" }),
     )
     .await;
-    assert!(status.is_client_error(), "frozen account transfer expected 4xx, got {status}");
+    assert!(
+        status.is_client_error(),
+        "frozen account transfer expected 4xx, got {status}"
+    );
 }
 
 #[tokio::test]
@@ -119,7 +126,10 @@ async fn frozen_account_cannot_withdraw() {
         json!({ "asset": "USDC", "amount": "1000000", "destination": "GDEST..." }),
     )
     .await;
-    assert!(status.is_client_error(), "frozen account withdrawal expected 4xx, got {status}");
+    assert!(
+        status.is_client_error(),
+        "frozen account withdrawal expected 4xx, got {status}"
+    );
 }
 
 #[tokio::test]
@@ -137,7 +147,10 @@ async fn frozen_account_cannot_send_payment_request() {
         json!({ "asset": "USDC", "amount": "1000000" }),
     )
     .await;
-    assert!(status.is_client_error(), "frozen account payment-request expected 4xx, got {status}");
+    assert!(
+        status.is_client_error(),
+        "frozen account payment-request expected 4xx, got {status}"
+    );
 }
 
 #[tokio::test]
@@ -155,7 +168,10 @@ async fn frozen_account_cannot_naira_withdraw() {
         json!({ "amount_kobo": 100, "bank_account_id": Uuid::new_v4() }),
     )
     .await;
-    assert!(status.is_client_error(), "frozen account naira withdrawal expected 4xx, got {status}");
+    assert!(
+        status.is_client_error(),
+        "frozen account naira withdrawal expected 4xx, got {status}"
+    );
 }
 
 // ── #624: Frozen accounts refused by remaining money-moving endpoints ────────
@@ -174,7 +190,10 @@ async fn frozen_account_cannot_create_money_request() {
         json!({ "recipient_tag": "any", "asset": "USDC", "amount": "10" }),
     )
     .await;
-    assert!(status.is_client_error(), "frozen account create money-request expected 4xx, got {status}");
+    assert!(
+        status.is_client_error(),
+        "frozen account create money-request expected 4xx, got {status}"
+    );
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
@@ -206,7 +225,10 @@ async fn frozen_account_cannot_accept_money_request() {
         json!({ "idempotency_key": Uuid::new_v4() }),
     )
     .await;
-    assert!(status.is_client_error(), "frozen account accept money-request expected 4xx, got {status}");
+    assert!(
+        status.is_client_error(),
+        "frozen account accept money-request expected 4xx, got {status}"
+    );
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
@@ -237,7 +259,10 @@ async fn frozen_account_cannot_pay_payment_request() {
         json!({ "amount": "0.1", "chain": "internal" }),
     )
     .await;
-    assert!(status.is_client_error(), "frozen account payment expected 4xx, got {status}");
+    assert!(
+        status.is_client_error(),
+        "frozen account payment expected 4xx, got {status}"
+    );
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
@@ -267,7 +292,10 @@ async fn frozen_account_cannot_execute_batch_payment() {
         json!({}),
     )
     .await;
-    assert!(status.is_client_error(), "frozen account batch execution expected 4xx, got {status}");
+    assert!(
+        status.is_client_error(),
+        "frozen account batch execution expected 4xx, got {status}"
+    );
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
@@ -296,6 +324,9 @@ async fn frozen_account_cannot_create_buy_order() {
         json!({ "quote_id": quote_id }),
     )
     .await;
-    assert!(status.is_client_error(), "frozen account buy order expected 4xx, got {status}");
+    assert!(
+        status.is_client_error(),
+        "frozen account buy order expected 4xx, got {status}"
+    );
     assert_eq!(status, StatusCode::FORBIDDEN);
 }

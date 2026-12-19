@@ -10,7 +10,6 @@ use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, deco
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-
 /// The default lifetime of a session token.
 pub const DEFAULT_EXPIRY_SECONDS: i64 = 24 * 60 * 60;
 

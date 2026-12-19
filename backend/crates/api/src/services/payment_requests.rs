@@ -38,9 +38,7 @@ pub async fn book_internal_payment(
     amount: i64,
 ) -> Result<Uuid, ApiError> {
     if amount <= 0 {
-        return Err(ApiError::BadRequest(
-            "amount must be positive".to_owned(),
-        ));
+        return Err(ApiError::BadRequest("amount must be positive".to_owned()));
     }
 
     let request = sqlx::query(
@@ -277,7 +275,10 @@ mod tests {
         settle_payment_request(&pool, expired).await.unwrap();
         settle_payment_request(&pool, partial).await.unwrap();
 
-        assert_eq!(status_of(&pool, expired).await, ("expired".to_owned(), false));
+        assert_eq!(
+            status_of(&pool, expired).await,
+            ("expired".to_owned(), false)
+        );
         assert_eq!(
             status_of(&pool, partial).await,
             ("partially_paid".to_owned(), false)

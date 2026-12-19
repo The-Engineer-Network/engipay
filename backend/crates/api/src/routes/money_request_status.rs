@@ -20,14 +20,20 @@ mod tests {
     #[test]
     fn overdue_pending_is_expired() {
         let now = Utc::now();
-        assert_eq!(effective_status("pending", now - Duration::seconds(1), now), "expired");
+        assert_eq!(
+            effective_status("pending", now - Duration::seconds(1), now),
+            "expired"
+        );
         assert_eq!(effective_status("pending", now, now), "expired");
     }
 
     #[test]
     fn future_pending_stays_pending() {
         let now = Utc::now();
-        assert_eq!(effective_status("pending", now + Duration::hours(1), now), "pending");
+        assert_eq!(
+            effective_status("pending", now + Duration::hours(1), now),
+            "pending"
+        );
     }
 
     #[test]

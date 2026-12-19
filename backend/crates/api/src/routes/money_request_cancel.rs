@@ -90,7 +90,10 @@ mod tests {
     #[test]
     fn resolved_requests_are_refused() {
         for s in ["accepted", "declined", "expired"] {
-            assert_eq!(cancel_outcome(s), CancelOutcome::Refuse(format!("request is {s}")));
+            assert_eq!(
+                cancel_outcome(s),
+                CancelOutcome::Refuse(format!("request is {s}"))
+            );
         }
     }
 }

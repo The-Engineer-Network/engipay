@@ -793,5 +793,8 @@ async fn concurrent_payments_cannot_overpay_a_payment_request() {
 
     // The payer must not have been charged more than the 10 USDC requested.
     let spent = 200_000_000 - balance(&pool, payer_id).await;
-    assert!(spent <= 100_000_000, "overpaid: payer was charged {spent} minor units");
+    assert!(
+        spent <= 100_000_000,
+        "overpaid: payer was charged {spent} minor units"
+    );
 }

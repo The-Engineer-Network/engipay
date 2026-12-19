@@ -126,7 +126,9 @@ async fn resolve_rejects_non_pending_row() {
     let id = seed_row(&pool, "unknown_recipient").await;
 
     // Resolve it once.
-    dlq_commands::resolve(&pool, id, "first resolution").await.unwrap();
+    dlq_commands::resolve(&pool, id, "first resolution")
+        .await
+        .unwrap();
 
     // Trying to resolve again must fail.
     let err = dlq_commands::resolve(&pool, id, "second resolution")
@@ -148,7 +150,9 @@ async fn resolve_rejects_non_pending_row() {
 #[ignore]
 async fn resolve_missing_id_returns_error() {
     let pool = pool().await;
-    let err = dlq_commands::resolve(&pool, i64::MAX, "note").await.unwrap_err();
+    let err = dlq_commands::resolve(&pool, i64::MAX, "note")
+        .await
+        .unwrap_err();
     assert!(
         err.to_string().contains("not found"),
         "error should mention not found: {err}"
@@ -161,7 +165,9 @@ async fn reprocess_rejects_non_pending_row() {
     use engipay_chain::deposit_creditor::DepositCreditor;
     let pool = pool().await;
     let id = seed_row(&pool, "unknown_recipient").await;
-    dlq_commands::resolve(&pool, id, "pre-resolved").await.unwrap();
+    dlq_commands::resolve(&pool, id, "pre-resolved")
+        .await
+        .unwrap();
 
     let creditor = DepositCreditor::new(pool.clone());
     let err = dlq_commands::reprocess(&pool, id, &creditor)

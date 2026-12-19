@@ -631,9 +631,7 @@ async fn jitter_sleep(attempt: u32) {
 
 // ── SQL helpers ────────────────────────────────────────────────────────
 
-pub async fn set_serializable(
-    tx: &mut sqlx::Transaction<'_, Postgres>,
-) -> Result<(), LedgerError> {
+pub async fn set_serializable(tx: &mut sqlx::Transaction<'_, Postgres>) -> Result<(), LedgerError> {
     sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
         .execute(&mut **tx)
         .await

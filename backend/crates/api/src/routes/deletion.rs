@@ -104,9 +104,10 @@ async fn get_export(
 
     // Get balances
     let store = PostgresLedgerStore::new(pool.clone());
-    let balances = store.get_user_balances(user_id).await.map_err(|err| {
-        ApiError::Internal(anyhow::anyhow!("failed to get balances: {}", err))
-    })?;
+    let balances = store
+        .get_user_balances(user_id)
+        .await
+        .map_err(|err| ApiError::Internal(anyhow::anyhow!("failed to get balances: {}", err)))?;
 
     let balance_exports: Vec<BalanceExport> = balances
         .into_iter()
@@ -120,9 +121,10 @@ async fn get_export(
         .collect();
 
     let active_holds: Option<Vec<HoldExport>> = if params.include_holds {
-        let holds = store.get_active_holds(user_id).await.map_err(|err| {
-            ApiError::Internal(anyhow::anyhow!("failed to get holds: {}", err))
-        })?;
+        let holds = store
+            .get_active_holds(user_id)
+            .await
+            .map_err(|err| ApiError::Internal(anyhow::anyhow!("failed to get holds: {}", err)))?;
         Some(
             holds
                 .into_iter()
@@ -257,7 +259,10 @@ async fn post_deletion_request(
     .execute(&mut *tx)
     .await
     .map_err(|err| {
-        ApiError::Internal(anyhow::anyhow!("failed to anonymize bank accounts: {}", err))
+        ApiError::Internal(anyhow::anyhow!(
+            "failed to anonymize bank accounts: {}",
+            err
+        ))
     })?;
 
     // Step 3: Erase KYC personal data. The session row is kept (status and
@@ -271,9 +276,7 @@ async fn post_deletion_request(
     .bind(user_id.as_uuid())
     .execute(&mut *tx)
     .await
-    .map_err(|err| {
-        ApiError::Internal(anyhow::anyhow!("failed to anonymize kyc data: {}", err))
-    })?;
+    .map_err(|err| ApiError::Internal(anyhow::anyhow!("failed to anonymize kyc data: {}", err)))?;
 
     // Step 4: Ledger postings are intentionally left untouched - the
     // double-entry ledger must remain append-only for audit/compliance.
@@ -291,11 +294,17 @@ async fn post_deletion_request(
     .fetch_one(&mut *tx)
     .await
     .map_err(|err| {
-        ApiError::Internal(anyhow::anyhow!("failed to record deletion request: {}", err))
+        ApiError::Internal(anyhow::anyhow!(
+            "failed to record deletion request: {}",
+            err
+        ))
     })?;
 
     tx.commit().await.map_err(|err| {
-        ApiError::Internal(anyhow::anyhow!("failed to commit deletion request: {}", err))
+        ApiError::Internal(anyhow::anyhow!(
+            "failed to commit deletion request: {}",
+            err
+        ))
     })?;
 
     Ok(Json(DeletionResponse {
@@ -340,12 +349,10 @@ async fn get_deletion_request(
 
 /// Register the routes.
 pub fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/export", get(get_export))
-        .route(
-            "/deletion-request",
-            post(post_deletion_request).get(get_deletion_request),
-        )
+    Router::new().route("/export", get(get_export)).route(
+        "/deletion-request",
+        post(post_deletion_request).get(get_deletion_request),
+    )
 }
 
 #[cfg(test)]
@@ -354,12 +361,16 @@ mod tests {
 
     #[test]
     fn export_request_defaults() {
-        let _ = ExportRequest { include_transactions: true };
+        let _ = ExportRequest {
+            include_transactions: true,
+        };
     }
 
     #[test]
     fn deletion_request_defaults() {
-        let _ = DeletionRequest { delete_transactions: false };
+        let _ = DeletionRequest {
+            delete_transactions: false,
+        };
     }
 
     #[test]

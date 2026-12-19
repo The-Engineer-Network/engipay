@@ -11,25 +11,18 @@ use tracing::{info, warn};
 #[derive(Debug)]
 enum Command {
     Serve,
-    Freeze {
-        user_id: uuid::Uuid,
-        reason: String,
-    },
-    Unfreeze {
-        user_id: uuid::Uuid,
-    },
+    Freeze { user_id: uuid::Uuid, reason: String },
+    Unfreeze { user_id: uuid::Uuid },
 }
 
 fn parse_args() -> anyhow::Result<Command> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("freeze") => {
-            let user_id_str = args
-                .next()
-                .context("freeze requires <user-id> argument")?;
-            let user_id = uuid::Uuid::parse_str(&user_id_str)
-                .context("user-id must be a valid UUID")?;
-            
+            let user_id_str = args.next().context("freeze requires <user-id> argument")?;
+            let user_id =
+                uuid::Uuid::parse_str(&user_id_str).context("user-id must be a valid UUID")?;
+
             // Look for --reason flag
             let mut reason = None;
             while let Some(arg) = args.next() {
@@ -39,15 +32,15 @@ fn parse_args() -> anyhow::Result<Command> {
                 }
             }
             let reason = reason.context("freeze requires --reason <text>")?;
-            
+
             Ok(Command::Freeze { user_id, reason })
         }
         Some("unfreeze") => {
             let user_id_str = args
                 .next()
                 .context("unfreeze requires <user-id> argument")?;
-            let user_id = uuid::Uuid::parse_str(&user_id_str)
-                .context("user-id must be a valid UUID")?;
+            let user_id =
+                uuid::Uuid::parse_str(&user_id_str).context("user-id must be a valid UUID")?;
             Ok(Command::Unfreeze { user_id })
         }
         Some(other) => anyhow::bail!("unknown command: {other}"),
@@ -70,10 +63,10 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn freeze_account(user_id: uuid::Uuid, reason: String) -> anyhow::Result<()> {
-    let database_url = std::env::var("DATABASE_URL")
-        .context("DATABASE_URL must be set for freeze command")?;
+    let database_url =
+        std::env::var("DATABASE_URL").context("DATABASE_URL must be set for freeze command")?;
     let pool = sqlx::PgPool::connect(&database_url).await?;
-    
+
     let actor = std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
         .unwrap_or_else(|_| "unknown".to_string());
@@ -83,7 +76,7 @@ async fn freeze_account(user_id: uuid::Uuid, reason: String) -> anyhow::Result<(
         .bind(user_id)
         .fetch_one(&pool)
         .await?;
-    
+
     if !exists {
         anyhow::bail!("user {user_id} does not exist");
     }
@@ -92,7 +85,7 @@ async fn freeze_account(user_id: uuid::Uuid, reason: String) -> anyhow::Result<(
     sqlx::query(
         "UPDATE user_profiles 
          SET frozen = true, frozen_reason = $2, frozen_by = NULL 
-         WHERE user_id = $1"
+         WHERE user_id = $1",
     )
     .bind(user_id)
     .bind(&reason)
@@ -102,7 +95,7 @@ async fn freeze_account(user_id: uuid::Uuid, reason: String) -> anyhow::Result<(
     // Record in audit log
     sqlx::query(
         "INSERT INTO freeze_audit (user_id, action, reason, actor) 
-         VALUES ($1, 'freeze', $2, $3)"
+         VALUES ($1, 'freeze', $2, $3)",
     )
     .bind(user_id)
     .bind(&reason)
@@ -116,10 +109,10 @@ async fn freeze_account(user_id: uuid::Uuid, reason: String) -> anyhow::Result<(
 }
 
 async fn unfreeze_account(user_id: uuid::Uuid) -> anyhow::Result<()> {
-    let database_url = std::env::var("DATABASE_URL")
-        .context("DATABASE_URL must be set for unfreeze command")?;
+    let database_url =
+        std::env::var("DATABASE_URL").context("DATABASE_URL must be set for unfreeze command")?;
     let pool = sqlx::PgPool::connect(&database_url).await?;
-    
+
     let actor = std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
         .unwrap_or_else(|_| "unknown".to_string());
@@ -129,7 +122,7 @@ async fn unfreeze_account(user_id: uuid::Uuid) -> anyhow::Result<()> {
         .bind(user_id)
         .fetch_one(&pool)
         .await?;
-    
+
     if !exists {
         anyhow::bail!("user {user_id} does not exist");
     }
@@ -138,7 +131,7 @@ async fn unfreeze_account(user_id: uuid::Uuid) -> anyhow::Result<()> {
     sqlx::query(
         "UPDATE user_profiles 
          SET frozen = false, frozen_reason = NULL, frozen_by = NULL 
-         WHERE user_id = $1"
+         WHERE user_id = $1",
     )
     .bind(user_id)
     .execute(&pool)
@@ -147,7 +140,7 @@ async fn unfreeze_account(user_id: uuid::Uuid) -> anyhow::Result<()> {
     // Record in audit log
     sqlx::query(
         "INSERT INTO freeze_audit (user_id, action, reason, actor) 
-         VALUES ($1, 'unfreeze', NULL, $2)"
+         VALUES ($1, 'unfreeze', NULL, $2)",
     )
     .bind(user_id)
     .bind(&actor)

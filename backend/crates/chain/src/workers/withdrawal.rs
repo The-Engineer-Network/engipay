@@ -42,7 +42,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Fault injection points for testing crash recovery in the withdrawal pipeline.
-/// 
+///
 /// Each variant corresponds to a step in the withdrawal status machine.
 /// After crashing at a point, the withdrawal should remain in its last
 /// stable status and the ledger balance should be preserved.
@@ -109,7 +109,6 @@ impl FaultInjection {
         crashed
     }
 }
-
 
 use engipay_core::{Asset, Chain, Money};
 use sqlx::PgPool;
@@ -288,7 +287,9 @@ impl WithdrawalWorker {
             // Simulate crash before sending
             error!(id = %withdrawal.id, "fault injection crash before dispatch");
             // Withdrawal stays in broadcasting, will be retried next poll
-            return DispatchOutcome::Retry { reason: "fault injection crash".to_owned() };
+            return DispatchOutcome::Retry {
+                reason: "fault injection crash".to_owned(),
+            };
         }
         let outcome = sender.send(withdrawal).await;
         match &outcome {
@@ -1111,7 +1112,10 @@ mod tests {
 
         // After crash, withdrawal should still be in broadcasting
         let (status, _) = status(pool, id).await;
-        assert_eq!(status, "broadcasting", "withdrawal should stay in broadcasting after crash before decode");
+        assert_eq!(
+            status, "broadcasting",
+            "withdrawal should stay in broadcasting after crash before decode"
+        );
         sqlx::query("DELETE FROM withdrawals")
             .execute(pool)
             .await
@@ -1131,7 +1135,10 @@ mod tests {
 
         // After crash, withdrawal should still be in broadcasting
         let (status, _) = status(pool, id).await;
-        assert_eq!(status, "broadcasting", "withdrawal should stay in broadcasting after crash before dispatch");
+        assert_eq!(
+            status, "broadcasting",
+            "withdrawal should stay in broadcasting after crash before dispatch"
+        );
         sqlx::query("DELETE FROM withdrawals")
             .execute(pool)
             .await
@@ -1152,7 +1159,10 @@ mod tests {
         // Simulate crash after outcome recorded - check status
         let (status, tx_hash) = status(pool, id).await;
         // With accepted outcome, status should be broadcast_accepted
-        assert_eq!(status, "broadcast_accepted", "withdrawal should be broadcast_accepted after normal flow");
+        assert_eq!(
+            status, "broadcast_accepted",
+            "withdrawal should be broadcast_accepted after normal flow"
+        );
         sqlx::query("DELETE FROM withdrawals")
             .execute(pool)
             .await
@@ -1224,12 +1234,12 @@ mod tests {
         assert_eq!(report.dispatched(), 1);
 
         // Check ledger balance after crash recovery
-        let balance = ledger
-            .get_balance(user)
-            .await
-            .unwrap_or(0);
+        let balance = ledger.get_balance(user).await.unwrap_or(0);
         // The hold should still be there since we crashed before completing
-        assert_eq!(balance, 1_000, "ledger balance should be preserved after crash");
+        assert_eq!(
+            balance, 1_000,
+            "ledger balance should be preserved after crash"
+        );
         sqlx::query("DELETE FROM withdrawals")
             .execute(pool)
             .await

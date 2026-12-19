@@ -30,7 +30,6 @@ use crate::services::kyc_provider::{FakeKycProvider, KycProvider};
 use crate::services::price_source::{FakePriceSource, PriceSource};
 use crate::services::receipts::ReceiptSigner;
 
-
 #[derive(Clone)]
 pub struct AppState {
     /// `None` only in local development without Postgres. Endpoints that need

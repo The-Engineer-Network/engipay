@@ -29,7 +29,10 @@ async fn get_json(path: &str) -> (StatusCode, Value) {
         .unwrap();
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
 }
 
 async fn post_json(path: &str, body: Value) -> (StatusCode, Value) {
@@ -46,7 +49,10 @@ async fn post_json(path: &str, body: Value) -> (StatusCode, Value) {
         .unwrap();
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
 }
 
 // ── GET /receipts/public-key ──────────────────────────────────────────────────
@@ -56,12 +62,17 @@ async fn public_key_endpoint_returns_key_id_and_base64_key() {
     let (status, body) = get_json("/receipts/public-key").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body["current_key_id"].is_string(), "missing current_key_id");
-    let key_b64 = body["current_public_key"].as_str().expect("current_public_key must be a string");
+    let key_b64 = body["current_public_key"]
+        .as_str()
+        .expect("current_public_key must be a string");
     // A valid base64-encoded Ed25519 public key is 44 chars (32 bytes → 44 chars with padding).
     let decoded = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, key_b64)
         .expect("current_public_key must be valid base64");
     assert_eq!(decoded.len(), 32, "Ed25519 public key must be 32 bytes");
-    assert!(body["historical_keys"].is_array(), "missing historical_keys array");
+    assert!(
+        body["historical_keys"].is_array(),
+        "missing historical_keys array"
+    );
 }
 
 // ── POST /receipts/verify ─────────────────────────────────────────────────────
@@ -74,8 +85,8 @@ async fn signed_receipt_verifies_through_http_endpoint() {
     let key_id = pk_body["current_key_id"].as_str().unwrap().to_owned();
 
     // 2. Build a receipt and sign it using the service directly.
-    use engipay_api::services::receipts::{Receipt, ReceiptSigner};
     use engipay_api::config::Config;
+    use engipay_api::services::receipts::{Receipt, ReceiptSigner};
     let config = Config::for_tests();
     let signer = ReceiptSigner::from_config_or_test(&config);
 
@@ -99,8 +110,8 @@ async fn signed_receipt_verifies_through_http_endpoint() {
 /// Tampers with one payload field and expects the verify endpoint to reject it.
 #[tokio::test]
 async fn tampered_receipt_fails_verification() {
-    use engipay_api::services::receipts::{Receipt, ReceiptSigner};
     use engipay_api::config::Config;
+    use engipay_api::services::receipts::{Receipt, ReceiptSigner};
     let config = Config::for_tests();
     let signer = ReceiptSigner::from_config_or_test(&config);
 
@@ -138,10 +149,7 @@ async fn fabricated_signature_fails_verification() {
     let key_id = pk_body["current_key_id"].as_str().unwrap();
 
     // A 64-byte all-zeroes "signature", base64-encoded.
-    let fake_sig = base64::Engine::encode(
-        &base64::engine::general_purpose::STANDARD,
-        &[0u8; 64],
-    );
+    let fake_sig = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &[0u8; 64]);
 
     let (status, body) = post_json(
         "/receipts/verify",

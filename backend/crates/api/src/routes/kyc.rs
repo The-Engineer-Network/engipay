@@ -219,18 +219,20 @@ async fn receive_webhook(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
-    let signature = headers
-        .get("x-kyc-signature")
-        .and_then(|v| v.to_str().ok());
+    let signature = headers.get("x-kyc-signature").and_then(|v| v.to_str().ok());
 
     let event = match state.kyc_provider.verify_webhook(&body, signature) {
         Ok(Some(e)) => e,
         Ok(None) => return Ok(StatusCode::OK),
         Err(KycError::Provider(_)) => {
-            return Err(ApiError::Unauthorized("invalid webhook signature".to_string()));
+            return Err(ApiError::Unauthorized(
+                "invalid webhook signature".to_string(),
+            ));
         }
         Err(e) => {
-            return Err(ApiError::Internal(anyhow::anyhow!("KYC webhook error: {e}")));
+            return Err(ApiError::Internal(anyhow::anyhow!(
+                "KYC webhook error: {e}"
+            )));
         }
     };
 
@@ -265,7 +267,9 @@ async fn receive_webhook(
 
     if let Some((user_id, current_tier)) = row {
         let (tier_after, outcome_str) = match event.outcome {
-            VerificationOutcome::Verified { tier } if is_valid_tier(tier) && tier > current_tier => {
+            VerificationOutcome::Verified { tier }
+                if is_valid_tier(tier) && tier > current_tier =>
+            {
                 (tier, "verified")
             }
             VerificationOutcome::Verified { .. } => (current_tier, "verified"),

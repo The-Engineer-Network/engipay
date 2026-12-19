@@ -41,7 +41,9 @@ pub fn decode_cursor(cursor: &str) -> Result<(DateTime<Utc>, Uuid), ApiError> {
     let bad = |m: &str| ApiError::BadRequest(m.to_string());
     let bytes = BASE64.decode(cursor).map_err(|_| bad("invalid cursor"))?;
     let text = String::from_utf8(bytes).map_err(|_| bad("invalid cursor encoding"))?;
-    let (ts, id) = text.split_once('|').ok_or_else(|| bad("invalid cursor format"))?;
+    let (ts, id) = text
+        .split_once('|')
+        .ok_or_else(|| bad("invalid cursor format"))?;
     let ts = DateTime::parse_from_rfc3339(ts)
         .map_err(|_| bad("invalid cursor format"))?
         .with_timezone(&Utc);
@@ -58,7 +60,11 @@ pub fn build_page(mut rows: Vec<PaymentRequestSummary>, limit: i64) -> PaymentRe
     } else {
         None
     };
-    PaymentRequestsPage { requests: rows, cursor, has_more }
+    PaymentRequestsPage {
+        requests: rows,
+        cursor,
+        has_more,
+    }
 }
 
 #[cfg(test)]

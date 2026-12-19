@@ -83,7 +83,10 @@ async fn json_request(
         .unwrap();
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
 }
 
 // ── #648: Batch idempotency ──────────────────────────────────────────────────
@@ -114,7 +117,9 @@ async fn batch_execute_never_pays_row_twice() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "upload failed: {body}");
-    let batch_id = body["batch_id"].as_str().unwrap_or_else(|| body["id"].as_str().unwrap());
+    let batch_id = body["batch_id"]
+        .as_str()
+        .unwrap_or_else(|| body["id"].as_str().unwrap());
     let batch_id = batch_id.to_owned();
 
     let ledger = PostgresLedgerStore::new(pool.clone());
@@ -122,7 +127,10 @@ async fn batch_execute_never_pays_row_twice() {
 
     let bal_before = {
         let bals = ledger.get_user_balances(uid).await.unwrap();
-        bals.iter().find(|b| b.asset == Asset::Usdc).map(|b| b.available).unwrap_or(0)
+        bals.iter()
+            .find(|b| b.asset == Asset::Usdc)
+            .map(|b| b.available)
+            .unwrap_or(0)
     };
 
     // First execute.
@@ -139,7 +147,10 @@ async fn batch_execute_never_pays_row_twice() {
 
     let bal_after_first = {
         let bals = ledger.get_user_balances(uid).await.unwrap();
-        bals.iter().find(|b| b.asset == Asset::Usdc).map(|b| b.available).unwrap_or(0)
+        bals.iter()
+            .find(|b| b.asset == Asset::Usdc)
+            .map(|b| b.available)
+            .unwrap_or(0)
     };
 
     // Second execute — must be a no-op.
@@ -156,12 +167,21 @@ async fn batch_execute_never_pays_row_twice() {
 
     let bal_after_second = {
         let bals = ledger.get_user_balances(uid).await.unwrap();
-        bals.iter().find(|b| b.asset == Asset::Usdc).map(|b| b.available).unwrap_or(0)
+        bals.iter()
+            .find(|b| b.asset == Asset::Usdc)
+            .map(|b| b.available)
+            .unwrap_or(0)
     };
 
     let debited_first = bal_before - bal_after_first;
     let debited_second = bal_after_first - bal_after_second;
 
-    assert!(debited_first > 0, "expected first execute to debit something");
-    assert_eq!(debited_second, 0, "second execute debited funds again (not idempotent)");
+    assert!(
+        debited_first > 0,
+        "expected first execute to debit something"
+    );
+    assert_eq!(
+        debited_second, 0,
+        "second execute debited funds again (not idempotent)"
+    );
 }

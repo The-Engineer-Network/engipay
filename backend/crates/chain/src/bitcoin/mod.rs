@@ -12,11 +12,11 @@ pub mod utxo;
 
 pub use confirmations::{MIN_BITCOIN_CONFIRMATIONS, is_bitcoin_confirmed};
 pub use cursor::{BITCOIN_CHAIN_ID, BitcoinCursor, BitcoinCursorError};
+pub use esplora::BitcoinEsploraClient;
 pub use sender::{
     BitcoinNetwork, BitcoinSenderError, BitcoinSigner, BitcoinWithdrawalSender, LocalTestSigner,
     PreparedTransaction, SenderConfig, Utxo, WithdrawalRequest,
 };
-pub use esplora::BitcoinEsploraClient;
 pub use utxo::{
     ConfirmedTransaction, DetectedUtxo, ScriptPubKey, TxOutput, Txid, UtxoWatchError, UtxoWatcher,
     sats_to_money,

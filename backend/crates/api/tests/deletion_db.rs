@@ -54,12 +54,21 @@ async fn fund_user(pool: &sqlx::PgPool, user_id: Uuid) {
     let ledger = PostgresLedgerStore::new(pool.clone());
     let uid = UserId::from_uuid(user_id);
     ledger
-        .deposit(uid, Money::from_minor(Asset::Usdc, 10_000_000), &format!("test-fund-{}", user_id))
+        .deposit(
+            uid,
+            Money::from_minor(Asset::Usdc, 10_000_000),
+            &format!("test-fund-{}", user_id),
+        )
         .await
         .unwrap();
 }
 
-async fn post_json(app: &axum::Router, path: &str, token: &str, body: Value) -> (StatusCode, Value) {
+async fn post_json(
+    app: &axum::Router,
+    path: &str,
+    token: &str,
+    body: Value,
+) -> (StatusCode, Value) {
     let response = app
         .clone()
         .oneshot(
@@ -75,7 +84,10 @@ async fn post_json(app: &axum::Router, path: &str, token: &str, body: Value) -> 
         .unwrap();
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
 }
 
 // ── #649: Deletion anonymisation ─────────────────────────────────────────────
@@ -99,13 +111,15 @@ async fn deletion_anonymises_profile_tag() {
     assert!(status.is_success(), "deletion request failed: {body}");
 
     // Tag must now be NULL.
-    let tag: Option<String> =
-        sqlx::query_scalar("SELECT tag FROM user_profiles WHERE id = $1")
-            .bind(user_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert!(tag.is_none(), "profile tag was not cleared after deletion request");
+    let tag: Option<String> = sqlx::query_scalar("SELECT tag FROM user_profiles WHERE id = $1")
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        tag.is_none(),
+        "profile tag was not cleared after deletion request"
+    );
 }
 
 #[tokio::test]
@@ -124,6 +138,12 @@ async fn deletion_keeps_ledger_postings() {
     let uid = UserId::from_uuid(user_id);
     let balances = ledger.get_user_balances(uid).await.unwrap();
     let usdc = balances.iter().find(|b| b.asset == Asset::Usdc);
-    assert!(usdc.is_some(), "ledger balance row was removed by deletion request");
-    assert!(usdc.unwrap().available > 0, "ledger balance cleared by deletion request");
+    assert!(
+        usdc.is_some(),
+        "ledger balance row was removed by deletion request"
+    );
+    assert!(
+        usdc.unwrap().available > 0,
+        "ledger balance cleared by deletion request"
+    );
 }

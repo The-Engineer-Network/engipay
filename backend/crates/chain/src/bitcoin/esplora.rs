@@ -12,8 +12,8 @@ use engipay_core::Chain;
 use reqwest::Client;
 use serde::Deserialize;
 
-use crate::{ChainClient, ChainError, ObservedDeposit};
 use super::utxo::{ConfirmedTransaction, ScriptPubKey, TxOutput, Txid, UtxoWatcher, sats_to_money};
+use crate::{ChainClient, ChainError, ObservedDeposit};
 
 /// An Esplora-backed deposit watcher that implements [`ChainClient`].
 pub struct BitcoinEsploraClient {
@@ -24,7 +24,11 @@ pub struct BitcoinEsploraClient {
 }
 
 impl BitcoinEsploraClient {
-    pub fn new(esplora_url: impl Into<String>, watcher: UtxoWatcher, custody_addresses: Vec<String>) -> Self {
+    pub fn new(
+        esplora_url: impl Into<String>,
+        watcher: UtxoWatcher,
+        custody_addresses: Vec<String>,
+    ) -> Self {
         let http = Client::builder()
             .timeout(Duration::from_secs(20))
             .user_agent(concat!("engipay-chain/", env!("CARGO_PKG_VERSION")))
@@ -143,8 +147,7 @@ impl ChainClient for BitcoinEsploraClient {
             let confirmed: Vec<ConfirmedTransaction> = raw_txs
                 .into_iter()
                 .filter(|tx| {
-                    tx.status.confirmed
-                        && tx.status.block_height.map_or(false, |h| h >= height)
+                    tx.status.confirmed && tx.status.block_height.map_or(false, |h| h >= height)
                 })
                 .map(|tx| {
                     let outputs = tx

@@ -360,17 +360,30 @@ async fn conversion_fails_when_hold_cannot_be_placed() {
         Some(json!({ "quote_id": quote_id })),
     )
     .await;
-    assert!(status.is_client_error(), "expected 4xx, got {status}: {err}");
+    assert!(
+        status.is_client_error(),
+        "expected 4xx, got {status}: {err}"
+    );
 
     // Balance must be unchanged.
     let ledger = PostgresLedgerStore::new(pool.clone());
     let uid = UserId::from_uuid(user_id);
     let balances = ledger.get_user_balances(uid).await.unwrap();
     let usdc = balances.iter().find(|b| b.asset == Asset::Usdc).unwrap();
-    assert_eq!(usdc.available, 1_000_000, "balance changed despite failed hold");
+    assert_eq!(
+        usdc.available, 1_000_000,
+        "balance changed despite failed hold"
+    );
 
     // The order status must be 'failed'.
-    let (s2, order) = send(&app, "GET", &format!("/v1/convert/orders/{quote_id}"), &token, None).await;
+    let (s2, order) = send(
+        &app,
+        "GET",
+        &format!("/v1/convert/orders/{quote_id}"),
+        &token,
+        None,
+    )
+    .await;
     assert_eq!(s2, StatusCode::OK, "{order}");
     assert_eq!(order["status"], "failed");
 }

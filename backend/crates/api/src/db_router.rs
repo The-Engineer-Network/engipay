@@ -1,5 +1,5 @@
 /// Database router that can route read/write operations to primary or replica pools.
-/// 
+///
 /// Rules:
 /// - Write operations (transfers, deposits, holds, etc.) always go to the primary database.
 /// - Read operations (balances, feeds, statements) go to the replica if available and
@@ -25,7 +25,7 @@ pub struct ReplicaStatus {
 }
 
 /// A database router that can route to primary or replica pools.
-/// 
+///
 /// Rules:
 /// - Write operations always go to the primary database.
 /// - Read operations go to the replica if available and the endpoint tolerates
@@ -62,7 +62,7 @@ impl DatabaseRouter {
     #[instrument(skip(self))]
     pub async fn check_replica_status(&mut self) -> &ReplicaStatus {
         let start = Instant::now();
-        
+
         if let Some(pool) = &self.replica_pool {
             // Try a simple query to check if the replica is available
             // and measure lag if possible
@@ -85,12 +85,12 @@ impl DatabaseRouter {
         } else {
             self.replica_status.available = false;
         }
-        
+
         &self.replica_status
     }
 
     /// Check if we should use the replica for a read operation.
-    /// 
+    ///
     /// @param tolerance_seconds Maximum acceptable replica lag in seconds.
     /// @param is_money_operation true if this is a balance check or money-moving path
     ///   that must always read from the primary to prevent stale data.
@@ -101,11 +101,11 @@ impl DatabaseRouter {
         if is_money_operation {
             return false;
         }
-        
+
         if !self.replica_status.available {
             return false;
         }
-        
+
         match self.replica_status.lag_seconds {
             Some(lag) if lag <= tolerance_seconds => true,
             Some(lag) if lag > tolerance_seconds => {
@@ -149,7 +149,10 @@ impl DatabaseRouter {
         let pool = self.get_pool_for_read(use_replica);
 
         if let Some(pool) = pool {
-            info!("Executing read query on {}", if use_replica { "replica" } else { "primary" });
+            info!(
+                "Executing read query on {}",
+                if use_replica { "replica" } else { "primary" }
+            );
             query_fn(pool).await
         } else {
             // Fallback to primary
@@ -178,14 +181,17 @@ impl DatabaseRouter {
         write_fn(primary).await
     }
 
-    async fn check_replica_availability(&self, pool: &PgPool) -> Result<ReplicaStatus, sqlx::Error> {
+    async fn check_replica_availability(
+        &self,
+        pool: &PgPool,
+    ) -> Result<ReplicaStatus, sqlx::Error> {
         // Try a simple query to verify the replica is accessible
         sqlx::query("SELECT 1 AS healthy").fetch_one(pool).await?;
-        
+
         // Check replication lag if possible (PostgreSQL specific)
         // We try to get the difference between primary and replica commit timestamps
         let lag_seconds: Option<f64> = self.try_measure_lag(pool).await;
-        
+
         Ok(ReplicaStatus {
             available: true,
             lag_seconds,
@@ -197,14 +203,14 @@ impl DatabaseRouter {
         // Try to get replication slot info or commit timestamps
         // This is PostgreSQL-specific and may not be available in all setups
         // For now, we'll try to get the latest transaction timestamp
-        
+
         // Method 1: Try to get the latest transaction timestamp from the primary
         // and compare with replica (if we had separate pools we could compare)
         // Since we share the same instance for now, return None
-        
+
         // For future: could check pg_replication_slots, pg_stat_replication, etc.
         // But those require access to the primary's system views
-        
+
         None
     }
 }
@@ -213,7 +219,7 @@ impl DatabaseRouter {
 mod tests {
     use super::*;
     use sqlx::PgPool;
-    
+
     #[tokio::test]
     async fn test_replica_status_check() {
         // Test with no replica pool
@@ -221,7 +227,7 @@ mod tests {
         let status = router.check_replica_status().await;
         assert!(!status.available);
     }
-    
+
     async fn create_test_pool() -> PgPool {
         // This would need a real PostgreSQL connection
         // For now, just return a lazy pool

@@ -145,7 +145,8 @@ impl ReconcileWorker {
     /// tolerance.
     pub async fn tick(&self) -> Result<Vec<AssetReport>, ReconcileError> {
         // --- 1. Fetch on-chain custody balances from all configured chains ---
-        let mut chain_map: std::collections::HashMap<Asset, i128> = std::collections::HashMap::new();
+        let mut chain_map: std::collections::HashMap<Asset, i128> =
+            std::collections::HashMap::new();
 
         // Stellar (always present).
         for (asset, balance) in self.stellar.custody_balances().await? {

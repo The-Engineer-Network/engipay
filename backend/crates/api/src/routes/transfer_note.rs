@@ -12,7 +12,9 @@ pub fn validate_note(note: Option<&str>) -> Result<(), ()> {
 
 /// Trimmed note, or `None` when absent or blank.
 pub fn normalize_note(note: Option<&str>) -> Option<String> {
-    note.map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)
+    note.map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
 }
 
 #[cfg(test)]

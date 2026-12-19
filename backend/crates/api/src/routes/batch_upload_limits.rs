@@ -66,7 +66,10 @@ impl UploadLimits {
 mod tests {
     use super::*;
 
-    const LIMITS: UploadLimits = UploadLimits { max_bytes: 100, max_rows: 3 };
+    const LIMITS: UploadLimits = UploadLimits {
+        max_bytes: 100,
+        max_rows: 3,
+    };
 
     #[test]
     fn size_at_limit_ok_over_limit_refused() {

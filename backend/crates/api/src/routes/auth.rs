@@ -30,10 +30,7 @@ pub fn routes() -> Router<AppState> {
 ///
 /// After this call the same bearer token will be rejected with 401 on every
 /// subsequent authenticated request, regardless of its remaining lifetime.
-async fn logout(
-    State(state): State<AppState>,
-    auth: AuthUser,
-) -> Result<StatusCode, ApiError> {
+async fn logout(State(state): State<AppState>, auth: AuthUser) -> Result<StatusCode, ApiError> {
     let claims = auth.verify(state.config.jwt_secret.as_bytes())?;
 
     if let (Some(jti), Some(ref pool)) = (claims.jti, state.database.as_ref()) {
@@ -45,12 +42,14 @@ async fn logout(
 
         let expires_at = chrono::DateTime::<chrono::Utc>::from_timestamp(claims.exp, 0)
             .unwrap_or_else(chrono::Utc::now);
-        sqlx::query("INSERT INTO revoked_tokens (jti, expires_at) VALUES ($1, $2) ON CONFLICT DO NOTHING")
-            .bind(jti.to_string())
-            .bind(expires_at)
-            .execute(pool)
-            .await
-            .map_err(|e| ApiError::Internal(anyhow::anyhow!("token revocation failed: {e}")))?;
+        sqlx::query(
+            "INSERT INTO revoked_tokens (jti, expires_at) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+        )
+        .bind(jti.to_string())
+        .bind(expires_at)
+        .execute(pool)
+        .await
+        .map_err(|e| ApiError::Internal(anyhow::anyhow!("token revocation failed: {e}")))?;
     }
 
     Ok(StatusCode::NO_CONTENT)

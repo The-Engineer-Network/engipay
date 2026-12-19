@@ -87,11 +87,7 @@ fn validate_destination_for_chain(destination: &str, chain: Chain) -> Result<(),
                 && dest.starts_with("0x")
                 && dest[2..].chars().all(|c| c.is_ascii_hexdigit())
         }
-        Chain::Bitcoin => {
-            dest.starts_with("bc1")
-                || dest.starts_with('1')
-                || dest.starts_with('3')
-        }
+        Chain::Bitcoin => dest.starts_with("bc1") || dest.starts_with('1') || dest.starts_with('3'),
     };
     if !valid {
         return Err(ApiError::from(LedgerError::InvalidDestination));
@@ -203,9 +199,8 @@ pub async fn create_withdrawal(
 
     // Check if withdrawal requires manual review. The threshold is parsed once
     // at startup and read from the shared config here.
-    let review_config = withdrawal_review::ReviewConfig::new(
-        state.config.withdrawal_review_threshold_usdc,
-    );
+    let review_config =
+        withdrawal_review::ReviewConfig::new(state.config.withdrawal_review_threshold_usdc);
     let review_decision = withdrawal_review::check_withdrawal(
         engipay_core::Money::from_minor(asset, i128::from(payload.amount)),
         &review_config,
@@ -333,11 +328,19 @@ pub async fn get_withdrawal(
     .await
     .map_err(|e| ApiError::Internal(anyhow::anyhow!("failed to load withdrawal: {}", e)))?;
 
-    let (id, user_id, amount, estimated_network_fee, destination, status, cooling_off_until, tx_hash) =
-        match row {
-            Some(row) => row,
-            None => return Err(ApiError::NotFound),
-        };
+    let (
+        id,
+        user_id,
+        amount,
+        estimated_network_fee,
+        destination,
+        status,
+        cooling_off_until,
+        tx_hash,
+    ) = match row {
+        Some(row) => row,
+        None => return Err(ApiError::NotFound),
+    };
 
     // Withdrawals belonging to another user are indistinguishable from missing
     // ones so their existence is not leaked.

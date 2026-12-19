@@ -71,7 +71,10 @@ pub fn route_stat(route: &str, method: &'static str, class: &'static str) -> Rou
 }
 
 fn escape_label(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
 }
 
 fn render_route_metrics(out: &mut String) {
@@ -207,7 +210,13 @@ mod tests {
         record_route("/v1/test-route/{id}", "GET", 500, 5);
 
         let ok = route_stat("/v1/test-route/{id}", "GET", "2xx");
-        assert_eq!(ok, RouteStat { count: 2, duration_us: 100 });
+        assert_eq!(
+            ok,
+            RouteStat {
+                count: 2,
+                duration_us: 100
+            }
+        );
         assert_eq!(route_stat("/v1/test-route/{id}", "GET", "5xx").count, 1);
 
         let output = render();

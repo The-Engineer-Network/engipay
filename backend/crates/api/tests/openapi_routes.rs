@@ -13,12 +13,7 @@ use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 /// Routes intentionally excluded from the OpenAPI spec (internal/metrics).
-const EXCLUDED_PREFIXES: &[&str] = &[
-    "/live",
-    "/ready",
-    "/metrics",
-    "/openapi.json",
-];
+const EXCLUDED_PREFIXES: &[&str] = &["/live", "/ready", "/metrics", "/openapi.json"];
 
 /// All public v1 routes that must appear in the spec.
 /// When a new route is added to routes/mod.rs it must also be added here.
@@ -65,8 +60,12 @@ async fn openapi_spec_is_served() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let spec: serde_json::Value = serde_json::from_slice(&bytes).expect("openapi.json is valid JSON");
-    assert!(spec.get("openapi").is_some(), "spec must have 'openapi' field");
+    let spec: serde_json::Value =
+        serde_json::from_slice(&bytes).expect("openapi.json is valid JSON");
+    assert!(
+        spec.get("openapi").is_some(),
+        "spec must have 'openapi' field"
+    );
     assert!(spec.get("paths").is_some(), "spec must have 'paths' field");
 }
 

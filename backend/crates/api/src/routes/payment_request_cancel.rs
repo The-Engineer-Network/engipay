@@ -68,10 +68,16 @@ pub async fn cancel_payment_request(
         .ok_or(ApiError::NotFound)?;
     let status: String = row.try_get("status").map_err(db_err)?;
     let expired: bool = row.try_get("expired").map_err(db_err)?;
-    let status = if expired && status == "pending" { "expired".to_string() } else { status };
+    let status = if expired && status == "pending" {
+        "expired".to_string()
+    } else {
+        status
+    };
     match check_cancellable(&status) {
         Err(msg) => Err(ApiError::BadRequest(msg)),
-        Ok(()) => Err(ApiError::Conflict("payment request could not be cancelled".to_string())),
+        Ok(()) => Err(ApiError::Conflict(
+            "payment request could not be cancelled".to_string(),
+        )),
     }
 }
 
@@ -86,7 +92,11 @@ mod tests {
 
     #[test]
     fn partially_paid_is_refused() {
-        assert!(check_cancellable("partially_paid").unwrap_err().contains("partially paid"));
+        assert!(
+            check_cancellable("partially_paid")
+                .unwrap_err()
+                .contains("partially paid")
+        );
     }
 
     #[test]

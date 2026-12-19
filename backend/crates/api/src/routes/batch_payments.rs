@@ -308,14 +308,15 @@ pub async fn approve_batch(
 
         // APPROVER RULE (issue #626): only the co-approver designated at upload
         // time may approve the batch. Any other user is forbidden.
-        let designated_approver: Option<Uuid> = sqlx::query_scalar(
-            "SELECT co_approver_id FROM batch_payments WHERE batch_id = $1",
-        )
-        .bind(batch_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(|e| ApiError::Internal(anyhow::anyhow!("failed to fetch co-approver: {}", e)))?
-        .flatten();
+        let designated_approver: Option<Uuid> =
+            sqlx::query_scalar("SELECT co_approver_id FROM batch_payments WHERE batch_id = $1")
+                .bind(batch_id)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| {
+                    ApiError::Internal(anyhow::anyhow!("failed to fetch co-approver: {}", e))
+                })?
+                .flatten();
 
         match designated_approver {
             Some(co) if co == approver_id.as_uuid() => {}
@@ -503,7 +504,13 @@ pub async fn execute_batch(
                 .bind(row_id)
                 .execute(&pool)
                 .await
-                .map_err(|e| ApiError::Internal(anyhow::anyhow!("failed to update row {}: {}", row_number, e)))?;
+                .map_err(|e| {
+                    ApiError::Internal(anyhow::anyhow!(
+                        "failed to update row {}: {}",
+                        row_number,
+                        e
+                    ))
+                })?;
             }
             Err(err_msg) => {
                 sqlx::query(
@@ -584,9 +591,7 @@ async fn execute_row_payment(
         return Err("missing destination or amount".to_owned());
     }
 
-    let asset: Asset = asset
-        .parse()
-        .map_err(|_| "invalid asset".to_owned())?;
+    let asset: Asset = asset.parse().map_err(|_| "invalid asset".to_owned())?;
     let money = Money::parse(asset, amount.trim()).map_err(|e| e.to_string())?;
 
     // Resolve the destination to an EngiPay user, if any.
@@ -625,12 +630,11 @@ async fn resolve_engipay_recipient(
     }
 
     let handle = dest.trim_start_matches('@');
-    let user_id: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM users WHERE username = $1")
-            .bind(handle)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| format!("failed to resolve recipient: {}", e))?;
+    let user_id: Option<Uuid> = sqlx::query_scalar("SELECT id FROM users WHERE username = $1")
+        .bind(handle)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| format!("failed to resolve recipient: {}", e))?;
     Ok(user_id)
 }
 
@@ -962,11 +966,12 @@ pub fn validate_row(row: &BatchPaymentRow, row_number: usize) -> Result<(Asset, 
 fn unpaid_batch_total_minor(rows: &[(String, String)]) -> Result<i128, ApiError> {
     let mut total: i128 = 0;
     for (asset, amount) in rows {
-        let asset: engipay_core::Asset = asset
-            .parse()
-            .map_err(|_| ApiError::Internal(anyhow::anyhow!("stored batch row has invalid asset")))?;
-        let money = engipay_core::Money::parse(asset, amount.trim())
-            .map_err(|_| ApiError::Internal(anyhow::anyhow!("stored batch row has invalid amount")))?;
+        let asset: engipay_core::Asset = asset.parse().map_err(|_| {
+            ApiError::Internal(anyhow::anyhow!("stored batch row has invalid asset"))
+        })?;
+        let money = engipay_core::Money::parse(asset, amount.trim()).map_err(|_| {
+            ApiError::Internal(anyhow::anyhow!("stored batch row has invalid amount"))
+        })?;
         total = total.saturating_add(money.minor);
     }
     Ok(total)
@@ -1134,8 +1139,7 @@ GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5,XLM,10.5,Payment 1
     fn tag_destinations_are_recognized_as_engipay_recipients() {
         // A tag destination is an EngiPay recipient; an address is not.
         let is_tag = |dest: &str| {
-            dest.starts_with('@')
-                || dest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            dest.starts_with('@') || dest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         };
         assert!(is_tag("@alice"));
         assert!(is_tag("alice"));

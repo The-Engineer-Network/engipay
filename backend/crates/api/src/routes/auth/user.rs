@@ -59,14 +59,13 @@ impl FromRequestParts<AppState> for AuthUser {
         if let Some(ref pool) = state.database {
             let claims = auth.verify(state.config.jwt_secret.as_bytes())?;
             if let Some(jti) = claims.jti {
-                let revoked: Option<(String,)> =
-                    sqlx::query_as("SELECT jti FROM revoked_tokens WHERE jti = $1 AND expires_at > NOW()")
-                        .bind(jti.to_string())
-                        .fetch_optional(pool)
-                        .await
-                        .map_err(|e| {
-                            ApiError::Internal(anyhow::anyhow!("revocation check failed: {e}"))
-                        })?;
+                let revoked: Option<(String,)> = sqlx::query_as(
+                    "SELECT jti FROM revoked_tokens WHERE jti = $1 AND expires_at > NOW()",
+                )
+                .bind(jti.to_string())
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| ApiError::Internal(anyhow::anyhow!("revocation check failed: {e}")))?;
                 if revoked.is_some() {
                     return Err(ApiError::Unauthorized("token has been revoked".to_string()));
                 }

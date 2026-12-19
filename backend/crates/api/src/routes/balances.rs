@@ -176,11 +176,13 @@ async fn get_balances(
     let mut db_router = DatabaseRouter::new(state.database.clone(), state.replica_database.clone());
 
     let balances = db_router
-        .read_with_fallback(|pool| async move {
-            let store = PostgresLedgerStore::new(pool.clone());
-            store.get_user_balances(user_id).await
-        },
-        true)
+        .read_with_fallback(
+            |pool| async move {
+                let store = PostgresLedgerStore::new(pool.clone());
+                store.get_user_balances(user_id).await
+            },
+            true,
+        )
         .await
         .map_err(|err| ApiError::Internal(anyhow::anyhow!(err.to_string())))?;
 
@@ -195,11 +197,13 @@ async fn get_balances(
     }
 
     let active_holds = db_router
-        .read_with_fallback(|pool| async move {
-            let store = PostgresLedgerStore::new(pool.clone());
-            store.get_active_holds(user_id).await
-        },
-        true)
+        .read_with_fallback(
+            |pool| async move {
+                let store = PostgresLedgerStore::new(pool.clone());
+                store.get_active_holds(user_id).await
+            },
+            true,
+        )
         .await
         .map_err(|err| ApiError::Internal(anyhow::anyhow!(err.to_string())))?
         .into_iter()

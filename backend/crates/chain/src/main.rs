@@ -334,10 +334,9 @@ async fn watch() -> anyhow::Result<()> {
     // ── Base (EVM) deposit watcher ──────────────────────────────────────────
     // Started when BASE_RPC_URL and BASE_CUSTODY_ADDRESS are both set;
     // shares the same shutdown token so Ctrl+C stops everything together.
-    if let (Ok(base_rpc), Ok(base_custody)) = (
-        env::var("BASE_RPC_URL"),
-        env::var("BASE_CUSTODY_ADDRESS"),
-    ) {
+    if let (Ok(base_rpc), Ok(base_custody)) =
+        (env::var("BASE_RPC_URL"), env::var("BASE_CUSTODY_ADDRESS"))
+    {
         use engipay_chain::evm::{BaseClient, BaseNetwork};
         use engipay_chain::watch::{ChainWatch, CursorFormat, watch_chain};
 
@@ -362,8 +361,14 @@ async fn watch() -> anyhow::Result<()> {
                 let base_creditor = creditor.clone();
                 let base_shutdown = shutdown.clone();
                 tokio::spawn(async move {
-                    if let Err(e) =
-                        watch_chain(Arc::new(base_client), base_cfg, base_cursor, base_creditor, base_shutdown).await
+                    if let Err(e) = watch_chain(
+                        Arc::new(base_client),
+                        base_cfg,
+                        base_cursor,
+                        base_creditor,
+                        base_shutdown,
+                    )
+                    .await
                     {
                         tracing::error!(error = %e, "Base watcher stopped with error");
                     }
@@ -407,17 +412,26 @@ async fn watch() -> anyhow::Result<()> {
         let btc_cursor = pool.as_ref().map(|p| CursorStore::new(p.clone()));
         let btc_creditor = creditor.clone();
         let btc_shutdown = shutdown.clone();
-        let btc_client = BitcoinEsploraClient::new(esplora_url, utxo_watcher, custody_addrs.clone());
+        let btc_client =
+            BitcoinEsploraClient::new(esplora_url, utxo_watcher, custody_addrs.clone());
         tokio::spawn(async move {
-            if let Err(e) =
-                watch_chain(Arc::new(btc_client), btc_cfg, btc_cursor, btc_creditor, btc_shutdown).await
+            if let Err(e) = watch_chain(
+                Arc::new(btc_client),
+                btc_cfg,
+                btc_cursor,
+                btc_creditor,
+                btc_shutdown,
+            )
+            .await
             {
                 tracing::error!(error = %e, "Bitcoin watcher stopped with error");
             }
         });
         info!(custody = ?custody_addrs, "Bitcoin deposit watcher started");
     } else {
-        info!("BITCOIN_ESPLORA_URL or BITCOIN_CUSTODY_ADDRESS not set; Bitcoin deposits will not be watched");
+        info!(
+            "BITCOIN_ESPLORA_URL or BITCOIN_CUSTODY_ADDRESS not set; Bitcoin deposits will not be watched"
+        );
     }
 
     loop {

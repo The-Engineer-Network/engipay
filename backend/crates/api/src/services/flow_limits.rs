@@ -96,7 +96,13 @@ mod tests {
 
     #[test]
     fn exceeded_maps_to_limit_exceeded() {
-        let err: ApiError = LimitError::Exceeded { tier: 0, current: 0, requested: 10, limit: 5 }.into();
+        let err: ApiError = LimitError::Exceeded {
+            tier: 0,
+            current: 0,
+            requested: 10,
+            limit: 5,
+        }
+        .into();
         assert!(matches!(err, ApiError::LimitExceeded(_)));
     }
 }

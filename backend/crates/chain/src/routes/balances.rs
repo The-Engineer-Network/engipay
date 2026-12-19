@@ -109,5 +109,3 @@ pub async fn get_balances(State(state): State<BalancesState>) -> impl IntoRespon
         "errors": errors,
     }))
 }
-
-

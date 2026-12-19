@@ -133,7 +133,9 @@ pub async fn create(
     let money = Money::parse(asset, payload.amount.trim())
         .map_err(|_| ApiError::BadRequest("amount must be a positive decimal value".into()))?;
     if money.minor <= 0 {
-        return Err(ApiError::BadRequest("amount must be greater than zero".into()));
+        return Err(ApiError::BadRequest(
+            "amount must be greater than zero".into(),
+        ));
     }
 
     // Validate expiry.
@@ -146,7 +148,9 @@ pub async fn create(
     // Validate note length.
     if let Some(note) = &payload.note {
         if note.chars().count() > 280 {
-            return Err(ApiError::BadRequest("note must be 280 characters or fewer".into()));
+            return Err(ApiError::BadRequest(
+                "note must be 280 characters or fewer".into(),
+            ));
         }
     }
 
@@ -494,7 +498,10 @@ mod tests {
     #[test]
     fn stored_request_amount_parses_to_minor_units() {
         let money = request_money("USDC", "12.50").unwrap();
-        assert_eq!(money.minor, Money::parse(Asset::Usdc, "12.50").unwrap().minor);
+        assert_eq!(
+            money.minor,
+            Money::parse(Asset::Usdc, "12.50").unwrap().minor
+        );
         assert!(request_money("NOPE", "1").is_err());
         assert!(request_money("USDC", "abc").is_err());
     }
