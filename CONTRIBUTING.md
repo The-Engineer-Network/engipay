@@ -17,6 +17,10 @@ EngiPay does four things: Naira on and off ramps, scan to pay and receive, walle
 
 Out of scope: lending, staking, yield, trading features, NFTs, and new chains. [PLAN.md](PLAN.md) explains why and is the source of truth.
 
+## Web app contributor guide
+
+Before working on the web app, read [docs/web.md](docs/web.md). It covers the folder structure, the rule that all API calls go through `lib/api.ts`, how to add a new endpoint end to end, how to resolve merge conflicts in shared files without dropping exports, and how to write hook and E2E tests.
+
 ## Setting up
 
 ### Web app
