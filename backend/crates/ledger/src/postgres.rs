@@ -631,9 +631,7 @@ async fn jitter_sleep(attempt: u32) {
 
 // ── SQL helpers ────────────────────────────────────────────────────────
 
-pub async fn set_serializable(
-    tx: &mut sqlx::Transaction<'_, Postgres>,
-) -> Result<(), LedgerError> {
+pub async fn set_serializable(tx: &mut sqlx::Transaction<'_, Postgres>) -> Result<(), LedgerError> {
     sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
         .execute(&mut **tx)
         .await
@@ -1213,6 +1211,140 @@ mod tests {
         let result = store.create_hold(alice, usdc(101), "hold-insuf").await;
 
         assert!(matches!(result, Err(LedgerError::InsufficientFunds { .. })));
+    }
+
+    // ── SEP-24 withdrawal holds (#829) ────────────────────────────────────
+    //
+    // A Naira withdrawal holds the user's USDC inside the same database
+    // transaction that writes the anchor transaction row, and later settles or
+    // releases that hold when the anchor completes or fails.
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL"]
+    async fn hold_created_in_caller_transaction_only_lands_on_commit() {
+        let pool = test_pool().await.unwrap();
+        let store = PostgresLedgerStore::new(pool.clone());
+        let alice = UserId::new();
+        ensure_user(&pool, alice).await;
+        store
+            .deposit(alice, usdc(100), "seed-anchor-hold")
+            .await
+            .unwrap();
+
+        let mut tx = pool.begin().await.unwrap();
+        set_serializable(&mut tx).await.unwrap();
+        let receipt = store
+            .create_hold_in_transaction(&mut tx, alice, usdc(40), "naira-withdrawal:commit")
+            .await
+            .unwrap();
+        assert!(!receipt.replayed);
+
+        // Nothing is visible to other connections before the caller commits:
+        // a failed anchor insert can still roll the hold back with it.
+        assert_eq!(
+            get_user_balance_from_pool(&pool, alice, Asset::Usdc, "available").await,
+            100
+        );
+        tx.commit().await.unwrap();
+
+        assert_eq!(
+            get_user_balance_from_pool(&pool, alice, Asset::Usdc, "available").await,
+            60
+        );
+        assert_eq!(
+            get_user_balance_from_pool(&pool, alice, Asset::Usdc, "held").await,
+            40
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL"]
+    async fn hold_created_in_caller_transaction_disappears_on_rollback() {
+        let pool = test_pool().await.unwrap();
+        let store = PostgresLedgerStore::new(pool.clone());
+        let alice = UserId::new();
+        ensure_user(&pool, alice).await;
+        store
+            .deposit(alice, usdc(100), "seed-anchor-hold-rollback")
+            .await
+            .unwrap();
+
+        let mut tx = pool.begin().await.unwrap();
+        set_serializable(&mut tx).await.unwrap();
+        store
+            .create_hold_in_transaction(&mut tx, alice, usdc(40), "naira-withdrawal:rollback")
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+
+        assert_eq!(
+            get_user_balance_from_pool(&pool, alice, Asset::Usdc, "available").await,
+            100
+        );
+        assert_eq!(
+            get_user_balance_from_pool(&pool, alice, Asset::Usdc, "held").await,
+            0
+        );
+        assert!(store.get_active_holds(alice).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL"]
+    async fn anchor_hold_settles_then_replays_and_released_hold_stays_released() {
+        let pool = test_pool().await.unwrap();
+        let store = PostgresLedgerStore::new(pool.clone());
+        let alice = UserId::new();
+        ensure_user(&pool, alice).await;
+        store
+            .deposit(alice, usdc(100), "seed-anchor-settle")
+            .await
+            .unwrap();
+
+        // Completion path: settle without a fee, then settle again as a
+        // replay (the anchor status can be reported twice).
+        store
+            .create_hold(alice, usdc(40), "naira-withdrawal:settle")
+            .await
+            .unwrap();
+        let settled = store
+            .settle_hold("naira-withdrawal:settle", None)
+            .await
+            .unwrap();
+        let replayed = store
+            .settle_hold("naira-withdrawal:settle", None)
+            .await
+            .unwrap();
+        assert!(!settled.replayed);
+        assert!(replayed.replayed);
+        assert_eq!(
+            get_user_balance_from_pool(&pool, alice, Asset::Usdc, "available").await,
+            60
+        );
+        assert_eq!(
+            get_user_balance_from_pool(&pool, alice, Asset::Usdc, "held").await,
+            0
+        );
+
+        // Error path: a second hold is released back to available.
+        store
+            .create_hold(alice, usdc(10), "naira-withdrawal:release")
+            .await
+            .unwrap();
+        let released = store
+            .release_hold("naira-withdrawal:release")
+            .await
+            .unwrap();
+        let replayed_release = store
+            .release_hold("naira-withdrawal:release")
+            .await
+            .unwrap();
+        assert!(!released.replayed);
+        assert!(replayed_release.replayed);
+        assert_eq!(
+            get_user_balance_from_pool(&pool, alice, Asset::Usdc, "available").await,
+            100
+        );
+        assert!(store.get_active_holds(alice).await.unwrap().is_empty());
     }
 
     // ── Transfer tests ─────────────────────────────────────────────────
