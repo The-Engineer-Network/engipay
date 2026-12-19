@@ -37,6 +37,53 @@ CREATE TABLE IF NOT EXISTS bank_accounts (
     UNIQUE (user_id, bank_code, account_number)
 );
 
+-- Multi-country payout destinations (issue #840): Kenya M-Pesa and bank accounts.
+-- Existing rows default to Nigeria so the original unique constraint keeps working.
+ALTER TABLE bank_accounts
+    ADD COLUMN IF NOT EXISTS country          TEXT NOT NULL DEFAULT 'NG',
+    ADD COLUMN IF NOT EXISTS destination_type TEXT NOT NULL DEFAULT 'bank',
+    ADD COLUMN IF NOT EXISTS mpesa_number     TEXT;
+
+ALTER TABLE bank_accounts
+    ALTER COLUMN bank_code DROP NOT NULL,
+    ALTER COLUMN account_number DROP NOT NULL;
+
+ALTER TABLE bank_accounts
+    DROP CONSTRAINT IF EXISTS bank_accounts_destination_type_check,
+    ADD CONSTRAINT bank_accounts_destination_type_check
+        CHECK (destination_type IN ('bank', 'm_pesa'));
+
+ALTER TABLE bank_accounts
+    DROP CONSTRAINT IF EXISTS bank_accounts_country_check,
+    ADD CONSTRAINT bank_accounts_country_check
+        CHECK (country IN ('NG', 'KE'));
+
+ALTER TABLE bank_accounts
+    DROP CONSTRAINT IF EXISTS bank_accounts_destination_fields_check,
+    ADD CONSTRAINT bank_accounts_destination_fields_check
+        CHECK (
+            (destination_type = 'bank'
+                AND bank_code IS NOT NULL
+                AND account_number IS NOT NULL
+                AND mpesa_number IS NULL)
+            OR
+            (destination_type = 'm_pesa'
+                AND mpesa_number IS NOT NULL
+                AND mpesa_number ~ '^\+254[0-9]{9}$'
+                AND bank_code IS NULL
+                AND account_number IS NULL)
+        );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bank_accounts_destination
+    ON bank_accounts (
+        user_id,
+        country,
+        destination_type,
+        COALESCE(bank_code, ''),
+        COALESCE(account_number, ''),
+        COALESCE(mpesa_number, '')
+    );
+
 CREATE TABLE IF NOT EXISTS conversions (
     id          UUID PRIMARY KEY,
     user_id     UUID NOT NULL REFERENCES users (id),

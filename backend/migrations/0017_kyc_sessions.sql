@@ -1,23 +1,50 @@
-The step asks me to create a new migration file `0018_deletion_requests.sql`. However, the file I'm given to edit is `0017_kyc_sessions.sql`. Since I must return the complete content of the file being edited, and the step is to create a new migration, I'll return the new migration file's content.
-
-```sql
--- Deletion requests: records each account deletion request so the returned
--- request id can be looked up and its real status shown to the user.
+-- Country-specific KYC tiers and daily limits.
 --
--- Status transitions: processing -> completed | failed.
--- completed_at is set when the request reaches a terminal state.
+-- Adds a country column to user_profiles (default 'NG' so existing Nigerian
+-- users are unchanged) and a country_kyc_limits table storing per-country,
+-- per-tier daily limits in local-currency minor units plus the currency code.
 
-CREATE TABLE IF NOT EXISTS deletion_requests (
-    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id         UUID NOT NULL REFERENCES users (id),
-    status          TEXT NOT NULL CHECK (status IN ('processing', 'completed', 'failed')),
+ALTER TABLE user_profiles
+    ADD COLUMN IF NOT EXISTS country TEXT NOT NULL DEFAULT 'NG';
+
+COMMENT ON COLUMN user_profiles.country IS 'ISO 3166-1 alpha-2 country code used to select KYC tier definitions and daily limits.';
+
+CREATE TABLE IF NOT EXISTS country_kyc_limits (
+    country         TEXT NOT NULL,
+    tier            INTEGER NOT NULL CHECK (tier >= 0),
+    currency        TEXT NOT NULL,
+    daily_limit_minor BIGINT NOT NULL CHECK (daily_limit_minor >= 0),
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-    completed_at    TIMESTAMPTZ NULL
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (country, tier)
 );
 
-CREATE INDEX IF NOT EXISTS idx_deletion_requests_user
-    ON deletion_requests (user_id, created_at DESC);
+COMMENT ON TABLE  country_kyc_limits                   IS 'Per-country, per-tier daily limits expressed in local-currency minor units.';
+COMMENT ON COLUMN country_kyc_limits.currency          IS 'ISO 4217 currency code for daily_limit_minor (e.g. NGN, GHS, KES).';
+COMMENT ON COLUMN country_kyc_limits.daily_limit_minor IS 'Daily limit in minor units of the local currency (e.g. kobo for NGN).';
 
-COMMENT ON TABLE  deletion_requests              IS 'Account deletion requests. Lets users look up the status of a request by id.';
-COMMENT ON COLUMN deletion_requests.status       IS 'Request status: processing, completed, or failed.';
-COMMENT ON COLUMN deletion_requests.completed_at IS 'When the request reached a terminal state (completed or failed). NULL while processing.';
+-- Nigeria: keep current limits exactly as they are.
+-- Tier 0 = 500 USDC equivalent in NGN (500 * 1500 = 750,000 NGN = 75,000,000 kobo),
+-- scaling by tier + 1.
+INSERT INTO country_kyc_limits (country, tier, currency, daily_limit_minor) VALUES
+    ('NG', 0, 'NGN', 75000000),
+    ('NG', 1, 'NGN', 150000000),
+    ('NG', 2, 'NGN', 225000000),
+    ('NG', 3, 'NGN', 300000000)
+ON CONFLICT (country, tier) DO NOTHING;
+
+-- Ghana: GHS limits in pesewas.
+INSERT INTO country_kyc_limits (country, tier, currency, daily_limit_minor) VALUES
+    ('GH', 0, 'GHS', 750000),
+    ('GH', 1, 'GHS', 1500000),
+    ('GH', 2, 'GHS', 2250000),
+    ('GH', 3, 'GHS', 3000000)
+ON CONFLICT (country, tier) DO NOTHING;
+
+-- Kenya: KES limits in cents.
+INSERT INTO country_kyc_limits (country, tier, currency, daily_limit_minor) VALUES
+    ('KE', 0, 'KES', 6500000),
+    ('KE', 1, 'KES', 13000000),
+    ('KE', 2, 'KES', 19500000),
+    ('KE', 3, 'KES', 26000000)
+ON CONFLICT (country, tier) DO NOTHING;

@@ -146,6 +146,155 @@ pub fn is_valid_tier(tier: i32) -> bool {
     (0..=MAX_TIER).contains(&tier)
 }
 
+// ── Country-specific tiers ────────────────────────────────────────────────────
+
+/// A country the platform supports. KYC tiers and accepted identity documents
+/// differ per country.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum Country {
+    /// Nigeria — BVN / NIN.
+    NG,
+    /// Ghana — Ghana Card.
+    GH,
+    /// Kenya — National ID.
+    KE,
+}
+
+impl Country {
+    /// The ISO 3166-1 alpha-2 code for this country.
+    pub fn code(self) -> &'static str {
+        match self {
+            Country::NG => "NG",
+            Country::GH => "GH",
+            Country::KE => "KE",
+        }
+    }
+
+    /// Parse a country from its ISO 3166-1 alpha-2 code (case-insensitive).
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code.to_ascii_uppercase().as_str() {
+            "NG" => Some(Country::NG),
+            "GH" => Some(Country::GH),
+            "KE" => Some(Country::KE),
+            _ => None,
+        }
+    }
+
+    /// The identity documents accepted for this country.
+    pub fn accepted_documents(self) -> &'static [&'static str] {
+        match self {
+            Country::NG => &["BVN", "NIN"],
+            Country::GH => &["Ghana Card"],
+            Country::KE => &["National ID"],
+        }
+    }
+}
+
+/// The definition of a single KYC tier for a country.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TierDefinition {
+    /// The tier number (0 = unverified).
+    pub tier: i32,
+    /// Human-readable description of what the tier requires.
+    pub description: &'static str,
+    /// Identity documents accepted at this tier.
+    pub accepted_documents: &'static [&'static str],
+}
+
+/// The tier definitions for a country, indexed by tier number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CountryTiers {
+    pub country: Country,
+    pub tiers: &'static [TierDefinition],
+}
+
+impl CountryTiers {
+    /// The maximum tier number for this country.
+    pub fn max_tier(&self) -> i32 {
+        self.tiers.iter().map(|t| t.tier).max().unwrap_or(0)
+    }
+
+    /// Look up the definition for `tier`, if it exists for this country.
+    pub fn definition(&self, tier: i32) -> Option<&TierDefinition> {
+        self.tiers.iter().find(|t| t.tier == tier)
+    }
+
+    /// `true` when `tier` is a valid tier number for this country.
+    pub fn is_valid_tier(&self, tier: i32) -> bool {
+        self.definition(tier).is_some()
+    }
+}
+
+const NG_TIERS: &[TierDefinition] = &[
+    TierDefinition {
+        tier: 0,
+        description: "Account created, no identity verification",
+        accepted_documents: &[],
+    },
+    TierDefinition {
+        tier: 1,
+        description: "Name + government ID verified by provider",
+        accepted_documents: &["BVN", "NIN"],
+    },
+    TierDefinition {
+        tier: 2,
+        description: "Name + ID + proof of address verified",
+        accepted_documents: &["BVN", "NIN"],
+    },
+];
+
+const GH_TIERS: &[TierDefinition] = &[
+    TierDefinition {
+        tier: 0,
+        description: "Account created, no identity verification",
+        accepted_documents: &[],
+    },
+    TierDefinition {
+        tier: 1,
+        description: "Name + Ghana Card verified by provider",
+        accepted_documents: &["Ghana Card"],
+    },
+    TierDefinition {
+        tier: 2,
+        description: "Name + Ghana Card + proof of address verified",
+        accepted_documents: &["Ghana Card"],
+    },
+];
+
+const KE_TIERS: &[TierDefinition] = &[
+    TierDefinition {
+        tier: 0,
+        description: "Account created, no identity verification",
+        accepted_documents: &[],
+    },
+    TierDefinition {
+        tier: 1,
+        description: "Name + National ID verified by provider",
+        accepted_documents: &["National ID"],
+    },
+    TierDefinition {
+        tier: 2,
+        description: "Name + National ID + proof of address verified",
+        accepted_documents: &["National ID"],
+    },
+];
+
+/// Look up the tier definitions for `country`.
+pub fn tiers_for_country(country: Country) -> CountryTiers {
+    let tiers = match country {
+        Country::NG => NG_TIERS,
+        Country::GH => GH_TIERS,
+        Country::KE => KE_TIERS,
+    };
+    CountryTiers { country, tiers }
+}
+
+/// Look up the tier definition for `tier` in `country`, if it exists.
+pub fn tier_definition(country: Country, tier: i32) -> Option<TierDefinition> {
+    tiers_for_country(country).definition(tier).copied()
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -181,5 +330,52 @@ mod tests {
         assert!(is_valid_tier(2));
         assert!(!is_valid_tier(-1));
         assert!(!is_valid_tier(3));
+    }
+
+    #[test]
+    fn ghana_tier_1_uses_ghana_card() {
+        let def = tier_definition(Country::GH, 1).unwrap();
+        assert_eq!(def.accepted_documents, &["Ghana Card"]);
+        assert_eq!(Country::GH.accepted_documents(), &["Ghana Card"]);
+    }
+
+    #[test]
+    fn kenya_tier_1_uses_national_id() {
+        let def = tier_definition(Country::KE, 1).unwrap();
+        assert_eq!(def.accepted_documents, &["National ID"]);
+    }
+
+    #[test]
+    fn nigeria_tier_definitions_unchanged() {
+        let tiers = tiers_for_country(Country::NG);
+        assert_eq!(tiers.max_tier(), MAX_TIER);
+        assert_eq!(
+            tiers.definition(0).unwrap().description,
+            "Account created, no identity verification"
+        );
+        assert_eq!(
+            tiers.definition(1).unwrap().description,
+            "Name + government ID verified by provider"
+        );
+        assert_eq!(
+            tiers.definition(2).unwrap().description,
+            "Name + ID + proof of address verified"
+        );
+        assert_eq!(tiers.definition(1).unwrap().accepted_documents, &["BVN", "NIN"]);
+        assert_eq!(tiers.definition(2).unwrap().accepted_documents, &["BVN", "NIN"]);
+        for tier in 0..=MAX_TIER {
+            assert!(tiers.is_valid_tier(tier));
+        }
+        assert!(!tiers.is_valid_tier(-1));
+        assert!(!tiers.is_valid_tier(MAX_TIER + 1));
+    }
+
+    #[test]
+    fn country_code_round_trip() {
+        assert_eq!(Country::from_code("ng"), Some(Country::NG));
+        assert_eq!(Country::from_code("GH"), Some(Country::GH));
+        assert_eq!(Country::from_code("ke"), Some(Country::KE));
+        assert_eq!(Country::from_code("XX"), None);
+        assert_eq!(Country::GH.code(), "GH");
     }
 }

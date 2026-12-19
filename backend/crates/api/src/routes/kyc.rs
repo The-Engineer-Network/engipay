@@ -38,7 +38,9 @@ use serde::Serialize;
 use crate::AppState;
 use crate::error::ApiError;
 use crate::routes::auth::AuthUser;
-use crate::services::kyc_provider::{KycError, VerificationOutcome, is_valid_tier};
+use crate::services::kyc_provider::{
+    KycError, VerificationOutcome, is_valid_tier_for_country,
+};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -58,6 +60,9 @@ pub struct SessionResponse {
     pub tier: i32,
     /// "verified", "failed", or "pending".
     pub outcome: String,
+    /// The user's country (ISO 3166-1 alpha-2, uppercase). Tier definitions
+    /// and limits are resolved against this country.
+    pub country: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -86,13 +91,16 @@ async fn create_session(
         .as_ref()
         .ok_or(ApiError::DatabaseUnavailable)?;
 
-    // Fetch the current tier.
-    let tier_before: i32 = sqlx::query_scalar("SELECT tier FROM user_profiles WHERE id = $1")
-        .bind(user_id.as_uuid())
-        .fetch_optional(db)
-        .await
-        .map_err(|e| ApiError::Internal(anyhow::anyhow!("failed to load profile: {e}")))?
-        .ok_or(ApiError::NotFound)?;
+    // Fetch the current tier and the user's country. Tier definitions and
+    // limits are country-specific, so the country is needed to validate the
+    // tier granted by the provider.
+    let (tier_before, country): (i32, String) =
+        sqlx::query_as("SELECT tier, country FROM user_profiles WHERE id = $1")
+            .bind(user_id.as_uuid())
+            .fetch_optional(db)
+            .await
+            .map_err(|e| ApiError::Internal(anyhow::anyhow!("failed to load profile: {e}")))?
+            .ok_or(ApiError::NotFound)?;
 
     // Start a session with the provider.
     // SECURITY: provider_ref must not contain document numbers or PII.
@@ -108,9 +116,13 @@ async fn create_session(
             }
         })?;
 
-    // Determine the new tier.
+    // Determine the new tier, validating against the user's country.
     let tier_after = match session.outcome {
-        VerificationOutcome::Verified { tier } if is_valid_tier(tier) && tier > tier_before => tier,
+        VerificationOutcome::Verified { tier }
+            if is_valid_tier_for_country(&country, tier) && tier > tier_before =>
+        {
+            tier
+        }
         _ => tier_before,
     };
 
@@ -167,6 +179,7 @@ async fn create_session(
             redirect_url: session.redirect_url,
             tier: tier_after,
             outcome: outcome_str.to_string(),
+            country,
         }),
     ))
 }
@@ -252,20 +265,26 @@ async fn receive_webhook(
         return Ok(StatusCode::OK);
     }
 
-    // Look up the session by provider_ref to find the user.
-    let row: Option<(uuid::Uuid, i32)> = sqlx::query_as(
-        "SELECT user_id, tier_after FROM kyc_sessions \
-         WHERE provider_ref = $1 \
-         ORDER BY created_at DESC LIMIT 1",
+    // Look up the session by provider_ref to find the user, and load the
+    // user's country so the verified tier is validated against the correct
+    // country-specific tier definitions.
+    let row: Option<(uuid::Uuid, i32, String)> = sqlx::query_as(
+        "SELECT s.user_id, s.tier_after, p.country \
+         FROM kyc_sessions s \
+         JOIN user_profiles p ON p.id = s.user_id \
+         WHERE s.provider_ref = $1 \
+         ORDER BY s.created_at DESC LIMIT 1",
     )
     .bind(&event.provider_ref)
     .fetch_optional(db)
     .await
     .map_err(|e| ApiError::Internal(anyhow::anyhow!("failed to look up KYC session: {e}")))?;
 
-    if let Some((user_id, current_tier)) = row {
+    if let Some((user_id, current_tier, country)) = row {
         let (tier_after, outcome_str) = match event.outcome {
-            VerificationOutcome::Verified { tier } if is_valid_tier(tier) && tier > current_tier => {
+            VerificationOutcome::Verified { tier }
+                if is_valid_tier_for_country(&country, tier) && tier > current_tier =>
+            {
                 (tier, "verified")
             }
             VerificationOutcome::Verified { .. } => (current_tier, "verified"),

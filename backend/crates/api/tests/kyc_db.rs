@@ -10,6 +10,8 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use engipay_api::auth::jwt::create_token;
 use engipay_api::middleware::rate_limit::RateLimiter;
+use engipay_api::services::kyc_provider::KycProvider;
+use engipay_api::services::limits;
 use engipay_api::{AppState, config::Config, router};
 use http_body_util::BodyExt;
 use serde_json::Value;
@@ -253,4 +255,95 @@ async fn tier_is_never_lowered() {
         .await
         .unwrap();
     assert_eq!(tier, 2);
+}
+
+async fn user_in_country(pool: &sqlx::PgPool, country: &str) -> (Uuid, String) {
+    let (id, token) = user(pool).await;
+    sqlx::query("UPDATE user_profiles SET country = $2 WHERE id = $1")
+        .bind(id)
+        .bind(country)
+        .execute(pool)
+        .await
+        .unwrap();
+    (id, token)
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn ghanaian_tier_one_user_gets_ghana_limits() {
+    let (app, pool) = setup().await;
+    let (user_id, token) = user_in_country(&pool, "GH").await;
+
+    // FakeKycProvider returns Verified { tier: 1 }.
+    let (status, body) = post_session(&app, &token).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["tier"], 1);
+
+    let country: String = sqlx::query_scalar("SELECT country FROM user_profiles WHERE id = $1")
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(country, "GH");
+
+    let ghana = limits::for_country("GH");
+    let tier_one = ghana.tier(1).expect("Ghana must define tier 1");
+    assert_eq!(tier_one.currency, "GHS");
+    assert_eq!(tier_one.daily_limit, ghana.tier_one_daily_limit());
+
+    // Ghana's limits must differ from Nigeria's.
+    let nigeria = limits::for_country("NG");
+    assert_ne!(
+        tier_one.daily_limit,
+        nigeria.tier(1).unwrap().daily_limit,
+        "Ghana tier-1 limits must not silently reuse Nigeria's"
+    );
+
+    // Cross-country comparison is expressed in USD.
+    let usd = tier_one.daily_limit_usd();
+    assert!(usd > 0.0, "Ghana tier-1 limit must convert to a positive USD amount");
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn ghanaian_user_requires_ghana_card_documents() {
+    let (app, pool) = setup().await;
+    let (_user_id, token) = user_in_country(&pool, "GH").await;
+
+    let (status, body) = post_session(&app, &token).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let requirements = KycProvider::document_requirements("GH", 1);
+    assert!(
+        requirements.iter().any(|doc| doc.eq_ignore_ascii_case("ghana_card")),
+        "Ghana tier 1 must require a Ghana Card: {requirements:?}"
+    );
+    assert!(
+        !requirements.iter().any(|doc| doc.eq_ignore_ascii_case("bvn")),
+        "Ghana tier 1 must not require a BVN: {requirements:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn nigerian_tier_one_limits_are_unchanged() {
+    let (app, pool) = setup().await;
+    let (user_id, token) = user_in_country(&pool, "NG").await;
+
+    let (status, body) = post_session(&app, &token).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["tier"], 1);
+
+    let country: String = sqlx::query_scalar("SELECT country FROM user_profiles WHERE id = $1")
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(country, "NG");
+
+    let nigeria = limits::for_country("NG");
+    let tier_one = nigeria.tier(1).expect("Nigeria must define tier 1");
+    assert_eq!(tier_one.currency, "NGN");
+    assert_eq!(tier_one.daily_limit, nigeria.tier_one_daily_limit());
+    assert_eq!(tier_one.daily_limit, 50_000);
 }

@@ -39,6 +39,9 @@ sha2.workspace = true
 sha3.workspace = true
 hex.workspace = true
 rand.workspace = true
+# Payout partners: HMAC webhook signature verification and constant-time comparison.
+hmac = "0.12"
+subtle = "2.6"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

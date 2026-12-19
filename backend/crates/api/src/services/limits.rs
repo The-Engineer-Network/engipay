@@ -6,6 +6,67 @@ use sqlx::PgPool;
 
 use crate::error::ApiError;
 
+/// Countries with their own KYC tier limits and local currency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Country {
+    Nigeria,
+    Ghana,
+    Kenya,
+}
+
+impl Country {
+    /// Local currency used to express this country's limits.
+    pub fn currency(self) -> Asset {
+        match self {
+            Country::Nigeria => Asset::Ngn,
+            Country::Ghana => Asset::Ghs,
+            Country::Kenya => Asset::Kes,
+        }
+    }
+
+    /// Tier-0 daily limit in local-currency minor units.
+    ///
+    /// Nigeria keeps its existing value exactly: 500 USDC equivalent.
+    pub fn tier_0_limit_minor(self) -> i128 {
+        match self {
+            Country::Nigeria => 500 * 10_000_000,
+            Country::Ghana => 5_000 * 100,
+            Country::Kenya => 50_000 * 100,
+        }
+    }
+}
+
+/// Converts an amount in local-currency minor units into USDC minor units
+/// using the supplied FX rate (local currency units per 1 USDC).
+///
+/// `fx_rate_per_usdc` is expressed in the local currency's major units, e.g.
+/// 1_600 for NGN means 1 USDC = 1,600 NGN.
+pub fn local_to_usdc_minor(local_minor: i128, local_decimals: u32, fx_rate_per_usdc: f64) -> i128 {
+    if fx_rate_per_usdc <= 0.0 || !fx_rate_per_usdc.is_finite() {
+        return 0;
+    }
+    let local_major = local_minor as f64 / 10f64.powi(local_decimals as i32);
+    let usdc_major = local_major / fx_rate_per_usdc;
+    (usdc_major * 10_000_000f64).round() as i128
+}
+
+/// Daily limit for `tier` in `country`, expressed in USDC minor units.
+pub fn country_tier_daily_limit_usdc(
+    country: Country,
+    tier: i32,
+    fx_rate_per_usdc: f64,
+) -> Money {
+    let local_limit = tier_daily_limit(tier, country.tier_0_limit_minor());
+    let decimals = match country.currency() {
+        Asset::Ngn => 2,
+        Asset::Ghs => 2,
+        Asset::Kes => 2,
+        _ => 2,
+    };
+    let usdc_minor = local_to_usdc_minor(local_limit.minor, decimals, fx_rate_per_usdc);
+    Money::from_minor(Asset::Usdc, usdc_minor)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum LimitError {
     #[error("database error: {0}")]
@@ -100,10 +161,58 @@ pub async fn check_velocity_limits(
     Ok(())
 }
 
+/// Country-aware variant of [`check_velocity_limits`]: converts the country's
+/// local-currency tier limit to USDC using `fx_rate_per_usdc` before comparing
+/// against the user's USDC 24h volume.
+pub async fn check_velocity_limits_for_country(
+    pool: &PgPool,
+    user_id: UserId,
+    tier: i32,
+    amount: Money,
+    country: Country,
+    fx_rate_per_usdc: f64,
+) -> Result<(), LimitError> {
+    let current = calculate_24h_volume(pool, user_id).await?;
+    let limit = country_tier_daily_limit_usdc(country, tier, fx_rate_per_usdc);
+
+    if current.minor.saturating_add(amount.minor) > limit.minor {
+        return Err(LimitError::Exceeded {
+            tier,
+            current: current.minor,
+            requested: amount.minor,
+            limit: limit.minor,
+        });
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::arithmetic_side_effects)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ghana_tier_1_user_gets_ghana_limits() {
+        // 1 USDC = 15 GHS
+        let fx_rate = 15.0;
+        let tier_1 = country_tier_daily_limit_usdc(Country::Ghana, 1, fx_rate);
+        // Ghana tier 0 = 5,000 GHS; tier 1 scales by (1 + 1) = 10,000 GHS.
+        // 10,000 GHS / 15 = 666.666... USDC.
+        let expected = local_to_usdc_minor(10_000 * 100, 2, fx_rate);
+        assert_eq!(tier_1, Money::from_minor(Asset::Usdc, expected));
+        assert!(tier_1.minor > 0);
+        // Ghana's tier-1 limit differs from Nigeria's tier-1 limit at the same FX rate.
+        let nigeria_tier_1 = country_tier_daily_limit_usdc(Country::Nigeria, 1, fx_rate);
+        assert_ne!(tier_1.minor, nigeria_tier_1.minor);
+    }
+
+    #[test]
+    fn local_to_usdc_minor_converts_using_fx_rate() {
+        // 1,600 NGN minor units (16.00 NGN) at 1,600 NGN/USDC = 0.01 USDC = 100,000 minor.
+        let usdc = local_to_usdc_minor(1_600, 2, 1_600.0);
+        assert_eq!(usdc, 100_000);
+    }
 
     #[test]
     fn tier_0_daily_limit_is_500_usdc() {

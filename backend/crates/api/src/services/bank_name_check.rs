@@ -27,6 +27,30 @@ pub struct AccountName {
 /// Implementations must not log the full account number.
 pub trait BankNameCheck: Send + Sync {
     fn lookup(&self, bank_code: &str, account_number: &str) -> Result<AccountName, NameCheckError>;
+
+    /// Destination-agnostic name enquiry entry point.
+    ///
+    /// `country` is an ISO 3166-1 alpha-2 code (e.g. `"NG"`, `"KE"`) and
+    /// `destination_type` identifies the kind of payout destination (e.g.
+    /// `"bank"`, `"mpesa"`). `identifier` is the bank code for bank accounts,
+    /// or the normalised E.164 phone number for mobile money destinations.
+    ///
+    /// The default implementation delegates bank accounts to [`Self::lookup`]
+    /// and rejects other destination types as unsupported. Implementations
+    /// must not log full account or phone numbers.
+    fn lookup_destination(
+        &self,
+        country: &str,
+        destination_type: &str,
+        identifier: &str,
+    ) -> Result<AccountName, NameCheckError> {
+        match destination_type {
+            "bank" => self.lookup(country, identifier),
+            other => Err(NameCheckError::Provider(format!(
+                "unsupported destination type: {other}"
+            ))),
+        }
+    }
 }
 
 // ── Fake implementation ───────────────────────────────────────────────────────
@@ -44,6 +68,22 @@ impl BankNameCheck for FakeBankNameCheck {
         Ok(AccountName {
             name: "Verified Account Holder".to_owned(),
         })
+    }
+
+    fn lookup_destination(
+        &self,
+        _country: &str,
+        destination_type: &str,
+        _identifier: &str,
+    ) -> Result<AccountName, NameCheckError> {
+        match destination_type {
+            "bank" | "mpesa" => Ok(AccountName {
+                name: "Verified Account Holder".to_owned(),
+            }),
+            other => Err(NameCheckError::Provider(format!(
+                "unsupported destination type: {other}"
+            ))),
+        }
     }
 }
 
@@ -77,5 +117,59 @@ mod tests {
         let checker = FakeBankNameCheckFails;
         let err = checker.lookup("044", "0123456789").unwrap_err();
         assert_eq!(err, NameCheckError::NotFound);
+    }
+
+    #[test]
+    fn fake_check_succeeds_for_mpesa_numbers() {
+        let checker = FakeBankNameCheck;
+        let result = checker
+            .lookup_destination("KE", "mpesa", "+254712345678")
+            .unwrap();
+        assert!(!result.name.is_empty());
+    }
+
+    #[test]
+    fn fake_check_succeeds_for_bank_destinations() {
+        let checker = FakeBankNameCheck;
+        let result = checker
+            .lookup_destination("NG", "bank", "0123456789")
+            .unwrap();
+        assert!(!result.name.is_empty());
+    }
+
+    #[test]
+    fn fake_check_rejects_unknown_destination_type() {
+        let checker = FakeBankNameCheck;
+        let err = checker
+            .lookup_destination("KE", "card", "+254712345678")
+            .unwrap_err();
+        assert!(matches!(err, NameCheckError::Provider(_)));
+    }
+
+    #[test]
+    fn default_lookup_destination_delegates_bank_accounts() {
+        struct BankOnly;
+        impl BankNameCheck for BankOnly {
+            fn lookup(
+                &self,
+                bank_code: &str,
+                account_number: &str,
+            ) -> Result<AccountName, NameCheckError> {
+                Ok(AccountName {
+                    name: format!("{bank_code}:{account_number}"),
+                })
+            }
+        }
+
+        let checker = BankOnly;
+        let result = checker
+            .lookup_destination("NG", "bank", "0123456789")
+            .unwrap();
+        assert_eq!(result.name, "NG:0123456789");
+
+        let err = checker
+            .lookup_destination("KE", "mpesa", "+254712345678")
+            .unwrap_err();
+        assert!(matches!(err, NameCheckError::Provider(_)));
     }
 }

@@ -253,3 +253,101 @@ async fn adding_same_account_twice_is_idempotent() {
     let (_, list) = send(&app, "GET", "/v1/bank-accounts", &token, None).await;
     assert_eq!(list.as_array().unwrap().len(), 1, "must not duplicate");
 }
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn save_an_mpesa_number() {
+    let (app, pool) = setup().await;
+    let (_, token) = user(&pool).await;
+
+    let (status, body) = send(
+        &app,
+        "POST",
+        "/v1/bank-accounts",
+        &token,
+        Some(json!({
+            "country": "KE",
+            "destination_type": "m_pesa",
+            "mpesa_number": "0712345678"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["destination_type"], "m_pesa");
+    assert_eq!(body["account_number_last4"], "5678");
+    assert!(body.get("mpesa_number").is_none());
+    assert!(body.get("account_number").is_none());
+
+    // Stored normalised to E.164.
+    let (_, list) = send(&app, "GET", "/v1/bank-accounts", &token, None).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["account_number_last4"], "5678");
+
+    let stored: String = sqlx::query_scalar(
+        "SELECT account_number FROM bank_accounts WHERE user_id = (SELECT user_id FROM bank_accounts LIMIT 1)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, "+254712345678");
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn badly_formatted_mpesa_numbers_are_rejected() {
+    let (app, pool) = setup().await;
+    let (_, token) = user(&pool).await;
+
+    for bad in [
+        "071234567a",   // letters
+        "0812345678",   // wrong prefix
+        "071234567",    // too short
+        "07123456789",  // too long
+        "0712 345 678", // spaces
+    ] {
+        let (status, body) = send(
+            &app,
+            "POST",
+            "/v1/bank-accounts",
+            &token,
+            Some(json!({
+                "country": "KE",
+                "destination_type": "m_pesa",
+                "mpesa_number": bad
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+    }
+
+    let (_, list) = send(&app, "GET", "/v1/bank-accounts", &token, None).await;
+    assert!(list.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn save_a_kenyan_bank_account() {
+    let (app, pool) = setup().await;
+    let (_, token) = user(&pool).await;
+
+    let (status, body) = send(
+        &app,
+        "POST",
+        "/v1/bank-accounts",
+        &token,
+        Some(json!({
+            "country": "KE",
+            "destination_type": "bank",
+            "bank_code": "011",
+            "account_number": "0123456789"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["account_number_last4"], "6789");
+    assert_eq!(body["verified"], true);
+
+    let (_, list) = send(&app, "GET", "/v1/bank-accounts", &token, None).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["account_number_last4"], "6789");
+}
