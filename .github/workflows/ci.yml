@@ -156,6 +156,14 @@ jobs:
           node-version: 22
           cache: npm
 
+      - name: Verify package-lock.json
+        run: |
+          echo "Checking package.json and package-lock.json are in sync..."
+          if ! npm ci --dry-run --ignore-scripts --no-fund; then
+            echo "::error::package-lock.json is out of sync with package.json. Run npm install with Node 22 and commit the updated lockfile."
+            exit 1
+          fi
+
       # --ignore-scripts: dependency install scripts never run in CI. The
       # September 2026 compromise spread through code that ran on install and build.
       - name: Install
