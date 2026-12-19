@@ -9,7 +9,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use engipay_core::Asset;
+use engipay_core::{Asset, Fiat, FiatMoney};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use uuid::Uuid;
@@ -116,12 +116,13 @@ async fn create_quote(
     let naira_kobo = buy::parse_naira_to_kobo(&req.naira_amount).ok_or_else(|| {
         ApiError::BadRequest("Enter a Naira amount such as 5000 or 5000.50.".to_string())
     })?;
+    let naira = FiatMoney::new(Fiat::Ngn, naira_kobo);
 
     let terms = Terms {
         kobo_per_unit,
         fee_bps,
     };
-    let priced = buy::price(naira_kobo, terms, Asset::Usdc.decimals()).ok_or_else(|| {
+    let priced = buy::price(naira.minor_units(), terms, Asset::Usdc.decimals()).ok_or_else(|| {
         ApiError::BadRequest("This amount is too small to buy any USDC.".to_string())
     })?;
 
@@ -207,11 +208,12 @@ async fn create_order(
     })?;
 
     let inserted = sqlx::query(
-        "INSERT INTO buy_orders (quote_id, user_id) VALUES ($1, $2) \
+        "INSERT INTO buy_orders (quote_id, user_id, currency) VALUES ($1, $2, $3) \
          ON CONFLICT (quote_id) DO NOTHING RETURNING id",
     )
     .bind(req.quote_id)
     .bind(user_id)
+    .bind(Fiat::Ngn.code())
     .fetch_optional(&mut *tx)
     .await
     .map_err(db_error)?;

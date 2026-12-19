@@ -91,6 +91,15 @@ pub const MIN_BITCOIN_FEE_RATE_SAT_VB: u64 = 1;
 /// How long a quote is expected to hold. Gas and mempool fees both move.
 pub const QUOTE_VALID_SECONDS: u32 = 30;
 
+/// Typical time for a Stellar payment to be included in a ledger: one close.
+pub const STELLAR_ESTIMATED_ARRIVAL_SECONDS: u32 = 5;
+
+/// Typical time for a Base transaction to be included: one L2 block.
+pub const BASE_ESTIMATED_ARRIVAL_SECONDS: u32 = 2;
+
+/// Typical time for a Bitcoin transaction to confirm at the 6-block target.
+pub const BITCOIN_ESTIMATED_ARRIVAL_SECONDS: u32 = 3_600;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Wire types
 // ─────────────────────────────────────────────────────────────────────────────
@@ -167,6 +176,39 @@ pub struct EstimateFeeResponse {
     pub source: FeeSource,
     pub breakdown: FeeBreakdown,
     pub expires_in_seconds: u32,
+    /// How long the transfer is expected to take to arrive, in seconds.
+    pub estimated_arrival_seconds: u32,
+}
+
+/// A request for the fee of an asset on every network that supports it.
+///
+/// Only `asset` is given: the caller wants to compare the networks before
+/// choosing one, so no destination is validated here.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EstimateAssetFeesRequest {
+    pub asset: Asset,
+}
+
+/// One network's quote inside a multi-network estimate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AssetFeeQuote {
+    pub chain: Chain,
+    pub asset: Asset,
+    pub fee_asset: Asset,
+    pub fee_minor: String,
+    pub fee: String,
+    pub source: FeeSource,
+    pub breakdown: FeeBreakdown,
+    pub expires_in_seconds: u32,
+    pub estimated_arrival_seconds: u32,
+}
+
+/// A quote for an asset on every network that supports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EstimateAssetFeesResponse {
+    pub asset: Asset,
+    pub quotes: Vec<AssetFeeQuote>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -476,7 +518,63 @@ pub fn quote(
         source,
         breakdown,
         expires_in_seconds: QUOTE_VALID_SECONDS,
+        estimated_arrival_seconds: estimated_arrival_seconds(request.chain),
     })
+}
+
+/// How long a transfer on `chain` is expected to take to arrive, in seconds.
+pub const fn estimated_arrival_seconds(chain: Chain) -> u32 {
+    match chain {
+        Chain::Stellar => STELLAR_ESTIMATED_ARRIVAL_SECONDS,
+        Chain::Base => BASE_ESTIMATED_ARRIVAL_SECONDS,
+        Chain::Bitcoin => BITCOIN_ESTIMATED_ARRIVAL_SECONDS,
+    }
+}
+
+/// Every network that supports `asset`, in a stable order.
+pub fn networks_for_asset(asset: Asset) -> Vec<Chain> {
+    [Chain::Base, Chain::Stellar, Chain::Bitcoin]
+        .into_iter()
+        .filter(|chain| asset.is_on(*chain))
+        .collect()
+}
+
+/// Prices `asset` on every network that supports it, reusing the per-chain
+/// oracle and quoting logic. A network whose fee source is unavailable is
+/// skipped rather than failing the whole comparison.
+pub async fn quote_asset_across_networks(
+    oracle: &dyn FeeOracle,
+    asset: Asset,
+) -> Result<Vec<AssetFeeQuote>, QuoteError> {
+    let mut quotes = Vec::new();
+    for chain in networks_for_asset(asset) {
+        let data = match oracle.fees(chain).await {
+            Ok(data) => data,
+            Err(_) => continue,
+        };
+        // A placeholder destination is not needed: the quote arithmetic only
+        // depends on the chain and the asset.
+        let request = ValidatedFeeRequest {
+            chain,
+            asset,
+            amount: Money::from_network_units(asset, chain, 0)
+                .map_err(|_| QuoteError::Overflow)?,
+            destination: String::new(),
+        };
+        let quoted = quote(&request, &data)?;
+        quotes.push(AssetFeeQuote {
+            chain: quoted.chain,
+            asset: quoted.asset,
+            fee_asset: quoted.fee_asset,
+            fee_minor: quoted.fee_minor,
+            fee: quoted.fee,
+            source: quoted.source,
+            breakdown: quoted.breakdown,
+            expires_in_seconds: quoted.expires_in_seconds,
+            estimated_arrival_seconds: quoted.estimated_arrival_seconds,
+        });
+    }
+    Ok(quotes)
 }
 
 /// Gas an asset's transfer costs on Base.
@@ -857,6 +955,22 @@ pub async fn estimate_fee(
         })?;
     tracing::debug!(chain = ?validated.chain, fee = %data, "quoted network fee");
     Ok(Json(quote(&validated, &data)?))
+}
+
+/// `POST /internal/estimate-asset-fees`.
+///
+/// Returns the fee and estimated arrival time for `asset` on every network that
+/// supports it, so a user can compare Base and Stellar before choosing one.
+pub async fn estimate_asset_fees(
+    State(state): State<ChainHttpState>,
+    payload: Result<Json<EstimateAssetFeesRequest>, JsonRejection>,
+) -> Result<Json<EstimateAssetFeesResponse>, FeeError> {
+    let Json(request) = payload.map_err(|rejection| RequestError::Body(rejection.body_text()))?;
+    let quotes = quote_asset_across_networks(state.fees.as_ref(), request.asset).await?;
+    Ok(Json(EstimateAssetFeesResponse {
+        asset: request.asset,
+        quotes,
+    }))
 }
 
 impl axum::response::IntoResponse for FeeError {
@@ -1595,6 +1709,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn usdc_quotes_are_returned_for_both_base_and_stellar() {
+        struct MultiOracle;
+        impl FeeOracle for MultiOracle {
+            fn fees(
+                &self,
+                chain: Chain,
+            ) -> Pin<Box<dyn Future<Output = Result<NetworkFeeData, ChainError>> + Send + '_>>
+            {
+                Box::pin(async move {
+                    match chain {
+                        Chain::Stellar => Ok(stellar_fees()),
+                        Chain::Base => Ok(NetworkFeeData::Base {
+                            base_fee_per_gas_wei: 1_000_000_000,
+                            max_priority_fee_per_gas_wei: 1_000_000_000,
+                        }),
+                        Chain::Bitcoin => Err(ChainError::NotImplemented),
+                    }
+                })
+            }
+        }
+
+        let quotes = quote_asset_across_networks(&MultiOracle, Asset::Usdc)
+            .await
+            .unwrap();
+        let chains: Vec<Chain> = quotes.iter().map(|quote| quote.chain).collect();
+        assert_eq!(chains, vec![Chain::Base, Chain::Stellar]);
+
+        let base = quotes.iter().find(|q| q.chain == Chain::Base).unwrap();
+        assert_eq!(base.fee_asset, Asset::Eth);
+        assert_eq!(base.fee_minor, "195000000000000");
+        assert_eq!(base.estimated_arrival_seconds, BASE_ESTIMATED_ARRIVAL_SECONDS);
+
+        let stellar = quotes.iter().find(|q| q.chain == Chain::Stellar).unwrap();
+        assert_eq!(stellar.fee_asset, Asset::Xlm);
+        assert_eq!(stellar.fee_minor, "5000100");
+        assert_eq!(
+            stellar.estimated_arrival_seconds,
+            STELLAR_ESTIMATED_ARRIVAL_SECONDS
+        );
+    }
+
+    #[tokio::test]
     async fn an_unreachable_upstream_is_reported_as_unavailable() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -1616,5 +1772,61 @@ mod tests {
 
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["error"]["code"], "upstream_unavailable");
+    }
+
+    #[tokio::test]
+    async fn the_asset_fee_endpoint_returns_both_usdc_networks() {
+        struct MultiOracle;
+        impl FeeOracle for MultiOracle {
+            fn fees(
+                &self,
+                chain: Chain,
+            ) -> Pin<Box<dyn Future<Output = Result<NetworkFeeData, ChainError>> + Send + '_>>
+            {
+                Box::pin(async move {
+                    match chain {
+                        Chain::Stellar => Ok(stellar_fees()),
+                        Chain::Base => Ok(NetworkFeeData::Base {
+                            base_fee_per_gas_wei: 1_000_000_000,
+                            max_priority_fee_per_gas_wei: 1_000_000_000,
+                        }),
+                        Chain::Bitcoin => Err(ChainError::NotImplemented),
+                    }
+                })
+            }
+        }
+
+        let app = router(Arc::new(MultiOracle));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/internal/estimate-asset-fees")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "asset": "USDC" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+
+        assert_eq!(body["asset"], "USDC");
+        let quotes = body["quotes"].as_array().unwrap();
+        assert_eq!(quotes.len(), 2);
+        let chains: Vec<&str> = quotes
+            .iter()
+            .map(|quote| quote["chain"].as_str().unwrap())
+            .collect();
+        assert!(chains.contains(&"base"));
+        assert!(chains.contains(&"stellar"));
+        for quote in quotes {
+            assert!(quote["fee_minor"].is_string());
+            assert!(quote["fee"].is_string());
+            assert!(quote["estimated_arrival_seconds"].is_u64());
+        }
     }
 }

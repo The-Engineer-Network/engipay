@@ -6,6 +6,8 @@ import { CheckCircle2, Clock, ExternalLink, Loader2, XCircle } from "lucide-reac
 import { PageHeader } from "@/components/app/PageHeader"
 import { Card, CardContent } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
 import {
   getWithdrawal,
   WITHDRAWAL_FINAL_STATUSES,
@@ -139,6 +141,191 @@ function CoolingOffNotice({ coolingOffUntil }: { coolingOffUntil: string }) {
   )
 }
 
+// ── network selection (USDC) ──────────────────────────────────────────────────
+
+type WithdrawNetwork = "base" | "stellar"
+
+interface NetworkFeeEstimate {
+  network: WithdrawNetwork
+  fee: number
+  estimated_arrival: string
+}
+
+const NETWORK_LABELS: Record<WithdrawNetwork, string> = {
+  base: "Base",
+  stellar: "Stellar",
+}
+
+const BASE_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/
+const STELLAR_ADDRESS_RE = /^[GM][A-Z2-7]{55}$/
+
+/** Returns an error message when the address does not match the chosen network. */
+function validateDestination(network: WithdrawNetwork, address: string): string | null {
+  const trimmed = address.trim()
+  if (!trimmed) return "Enter a destination address."
+  if (network === "base") {
+    if (STELLAR_ADDRESS_RE.test(trimmed)) {
+      return "This looks like a Stellar address. Base addresses must start with 0x."
+    }
+    if (!BASE_ADDRESS_RE.test(trimmed)) {
+      return "Invalid Base address. It must be a 0x address with 40 hex characters."
+    }
+    return null
+  }
+  if (BASE_ADDRESS_RE.test(trimmed)) {
+    return "This looks like a Base address. Stellar addresses must start with G or M."
+  }
+  if (!STELLAR_ADDRESS_RE.test(trimmed)) {
+    return "Invalid Stellar address. It must start with G or M and be 56 characters long."
+  }
+  return null
+}
+
+function NetworkOption({
+  network,
+  estimate,
+  selected,
+  onSelect,
+}: {
+  network: WithdrawNetwork
+  estimate: NetworkFeeEstimate | undefined
+  selected: boolean
+  onSelect: () => void
+}) {
+  return (
+    <button
+      type="button"
+      role="radio"
+      aria-checked={selected}
+      onClick={onSelect}
+      className={`flex-1 rounded-lg border p-4 text-left transition-colors ${
+        selected
+          ? "border-primary bg-primary/5 ring-1 ring-primary"
+          : "border-border hover:border-primary/50"
+      }`}
+    >
+      <p className="text-sm font-semibold">{NETWORK_LABELS[network]}</p>
+      {estimate ? (
+        <div className="mt-1 space-y-0.5 text-xs text-muted-foreground">
+          <p>Fee: {formatAmount(estimate.fee)} NGN</p>
+          <p>Arrives: {estimate.estimated_arrival}</p>
+        </div>
+      ) : (
+        <p className="mt-1 text-xs text-muted-foreground">Loading fee…</p>
+      )}
+    </button>
+  )
+}
+
+function UsdcWithdrawForm() {
+  const [network, setNetwork] = useState<WithdrawNetwork>("base")
+  const [address, setAddress] = useState("")
+  const [estimates, setEstimates] = useState<NetworkFeeEstimate[]>([])
+  const [loadingEstimates, setLoadingEstimates] = useState(true)
+  const [error, setError] = useState<string | null>(null)
+  const [submitting, setSubmitting] = useState(false)
+
+  useEffect(() => {
+    let cancelled = false
+    const load = async () => {
+      try {
+        const res = await fetch("/api/chain/estimate-fee?asset=USDC")
+        if (!res.ok) throw new Error("Failed to load network fees.")
+        const data = (await res.json()) as NetworkFeeEstimate[]
+        if (!cancelled) setEstimates(data)
+      } catch (err) {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : "Failed to load network fees.")
+        }
+      } finally {
+        if (!cancelled) setLoadingEstimates(false)
+      }
+    }
+    void load()
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    const validationError = validateDestination(network, address)
+    if (validationError) {
+      setError(validationError)
+      return
+    }
+    setError(null)
+    setSubmitting(true)
+    try {
+      const res = await fetch("/api/withdrawals", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ asset: "USDC", network, destination: address.trim() }),
+      })
+      if (!res.ok) {
+        const body = await res.json().catch(() => null)
+        throw new Error(body?.message ?? "Failed to submit withdrawal.")
+      }
+      setAddress("")
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to submit withdrawal.")
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  return (
+    <Card className="mb-6">
+      <CardContent className="p-6">
+        <h2 className="mb-4 text-base font-semibold">Withdraw USDC</h2>
+        <form onSubmit={handleSubmit} className="space-y-4" noValidate>
+          <div role="radiogroup" aria-label="Withdrawal network" className="flex gap-3">
+            {(["base", "stellar"] as WithdrawNetwork[]).map((n) => (
+              <NetworkOption
+                key={n}
+                network={n}
+                estimate={estimates.find((e) => e.network === n)}
+                selected={network === n}
+                onSelect={() => {
+                  setNetwork(n)
+                  setError(null)
+                }}
+              />
+            ))}
+          </div>
+
+          <div className="space-y-1">
+            <label htmlFor="usdc-destination" className="text-sm font-medium">
+              {NETWORK_LABELS[network]} destination address
+            </label>
+            <Input
+              id="usdc-destination"
+              value={address}
+              onChange={(e) => setAddress(e.target.value)}
+              placeholder={
+                network === "base"
+                  ? "0x…"
+                  : "G… or M…"
+              }
+              aria-invalid={error ? true : undefined}
+            />
+          </div>
+
+          {error && (
+            <p role="alert" className="text-sm text-destructive">
+              {error}
+            </p>
+          )}
+
+          <Button type="submit" disabled={submitting || loadingEstimates}>
+            {submitting ? "Submitting…" : `Withdraw on ${NETWORK_LABELS[network]}`}
+          </Button>
+        </form>
+      </CardContent>
+    </Card>
+  )
+}
+
 // ── detail row ────────────────────────────────────────────────────────────────
 
 function DetailRow({ label, children }: { label: string; children: React.ReactNode }) {
@@ -198,6 +385,8 @@ export default function WithdrawalStatusPage() {
         description="Track this withdrawal to its destination."
         backHref="/dashboard"
       />
+
+      <UsdcWithdrawForm />
 
       {loading && (
         <Card>

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use engipay_core::{Asset, Money};
+use engipay_core::{Asset, Fiat, FiatMoney, Money};
 
 use crate::AppState;
 use crate::error::ApiError;
@@ -117,7 +117,7 @@ pub async fn start_deposit(
     crate::services::frozen::ensure_not_frozen(pool, user_id.as_uuid()).await?;
 
     // Validate amount: parse with exact decimal arithmetic, reject too-precise amounts
-    let parsed_amt = Money::parse(Asset::Usdc, request.amount.trim())
+    let parsed_amt = FiatMoney::parse(Fiat::Ngn, request.amount.trim())
         .map_err(|e| ApiError::BadRequest(format!("invalid deposit amount: {e}")))?;
     if !parsed_amt.is_positive() {
         return Err(ApiError::BadRequest(
@@ -144,11 +144,11 @@ pub async fn start_deposit(
             INSERT INTO anchor_transactions (
                 transaction_id, user_id, direction, asset, amount_requested,
                 sep24_id, sep24_interactive_url, status, status_message,
-                jwt, jwt_expires_at, started_at
+                jwt, jwt_expires_at, currency, started_at
             ) VALUES (
                 $1, $2, 'deposit'::anchor_direction, 'USDC', $3,
                 $4, $5, 'incomplete'::anchor_status, 'Awaiting user bank transfer',
-                $6, $7, NOW()
+                $6, $7, $8, NOW()
             )
             "#,
         )
@@ -159,6 +159,7 @@ pub async fn start_deposit(
         .bind(&interactive_url)
         .bind(&jwt_token)
         .bind(jwt_expires_at)
+        .bind(Fiat::Ngn.code())
         .execute(pool)
         .await
         .map_err(|e| {
@@ -245,7 +246,7 @@ pub async fn start_withdrawal(
     }
 
     // Validate amount: parse with exact decimal arithmetic, reject too-precise amounts
-    let parsed_amt = Money::parse(Asset::Usdc, request.amount.trim())
+    let parsed_amt = FiatMoney::parse(Fiat::Ngn, request.amount.trim())
         .map_err(|e| ApiError::BadRequest(format!("invalid withdrawal amount: {e}")))?;
     if !parsed_amt.is_positive() {
         return Err(ApiError::BadRequest(
@@ -300,11 +301,11 @@ pub async fn start_withdrawal(
             INSERT INTO anchor_transactions (
                 transaction_id, user_id, direction, asset, amount_requested,
                 sep24_id, sep24_interactive_url, status, status_message,
-                jwt, jwt_expires_at, withdrawal_id, started_at
+                jwt, jwt_expires_at, withdrawal_id, currency, started_at
             ) VALUES (
                 $1, $2, 'withdrawal'::anchor_direction, 'USDC', $3,
                 $4, $5, 'pending_anchor'::anchor_status, 'Withdrawal initiated with anchor',
-                $6, $7, $8, NOW()
+                $6, $7, $8, $9, NOW()
             )
             "#,
         )
@@ -316,6 +317,7 @@ pub async fn start_withdrawal(
         .bind(&jwt_token)
         .bind(jwt_expires_at)
         .bind(withdrawal_id)
+        .bind(Fiat::Ngn.code())
         .execute(&mut *tx)
         .await
         .map_err(|e| {
@@ -571,6 +573,17 @@ mod tests {
         );
         // 7 decimal places is the maximum and must be accepted.
         assert!(Money::parse(Asset::Usdc, "0.0000001").is_ok());
+    }
+
+    #[test]
+    fn ngn_amounts_parse_as_fiat() {
+        let amt = FiatMoney::parse(Fiat::Ngn, "10000").unwrap();
+        assert!(amt.is_positive());
+        assert_eq!(amt.currency(), Fiat::Ngn);
+        assert_eq!(amt.format(), "₦10,000.00");
+        // Fiat amounts cannot be mixed with crypto amounts.
+        let crypto = Money::parse(Asset::Usdc, "10").unwrap();
+        assert!(amt.checked_add(&crypto).is_err());
     }
 
     #[test]

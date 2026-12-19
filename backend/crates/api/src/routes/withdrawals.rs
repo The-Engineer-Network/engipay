@@ -70,6 +70,21 @@ fn parse_asset_chain(asset: &str, chain: &str) -> Result<(Asset, Chain), ApiErro
     Ok((asset, chain))
 }
 
+/// Returns `true` when `dest` looks like a Stellar address (G or M prefix,
+/// 56 alphanumeric characters).
+fn looks_like_stellar_address(dest: &str) -> bool {
+    dest.len() == 56
+        && (dest.starts_with('G') || dest.starts_with('M'))
+        && dest.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// Returns `true` when `dest` looks like an EVM/Base address (`0x` + 40 hex).
+fn looks_like_base_address(dest: &str) -> bool {
+    dest.len() == 42
+        && dest.starts_with("0x")
+        && dest[2..].chars().all(|c| c.is_ascii_hexdigit())
+}
+
 /// Validates that `destination` is a well-formed address for `chain`.
 fn validate_destination_for_chain(destination: &str, chain: Chain) -> Result<(), ApiError> {
     let dest = destination.trim();
@@ -77,16 +92,8 @@ fn validate_destination_for_chain(destination: &str, chain: Chain) -> Result<(),
         return Err(ApiError::from(LedgerError::InvalidDestination));
     }
     let valid = match chain {
-        Chain::Stellar => {
-            dest.len() == 56
-                && dest.starts_with('G')
-                && dest.chars().all(|c| c.is_ascii_alphanumeric())
-        }
-        Chain::Base => {
-            dest.len() == 42
-                && dest.starts_with("0x")
-                && dest[2..].chars().all(|c| c.is_ascii_hexdigit())
-        }
+        Chain::Stellar => looks_like_stellar_address(dest),
+        Chain::Base => looks_like_base_address(dest),
         Chain::Bitcoin => {
             dest.starts_with("bc1")
                 || dest.starts_with('1')
@@ -94,7 +101,18 @@ fn validate_destination_for_chain(destination: &str, chain: Chain) -> Result<(),
         }
     };
     if !valid {
-        return Err(ApiError::from(LedgerError::InvalidDestination));
+        let message = match chain {
+            Chain::Base if looks_like_stellar_address(dest) => {
+                "destination looks like a Stellar address; Base withdrawals require a 0x address"
+                    .to_owned()
+            }
+            Chain::Stellar if looks_like_base_address(dest) => {
+                "destination looks like a Base (0x) address; Stellar withdrawals require a G or M address"
+                    .to_owned()
+            }
+            _ => format!("invalid destination address for chain {chain}"),
+        };
+        return Err(ApiError::BadRequest(message));
     }
     Ok(())
 }
@@ -696,10 +714,76 @@ mod tests {
             "amount": 1_000,
             "estimated_network_fee": 25,
             "destination": "0xSomeOtherUserAddress",
+            "asset": "USDC",
+            "chain": "base",
         }))
         .expect("valid request");
         assert_eq!(payload.amount, 1_000);
         assert_eq!(payload.estimated_network_fee, 25);
         assert_eq!(payload.destination, "0xSomeOtherUserAddress");
+        assert_eq!(payload.asset, "USDC");
+        assert_eq!(payload.chain, "base");
+    }
+
+    // ── Network-aware destination validation ─────────────────────────────────
+
+    const STELLAR_ADDR: &str = "GUSERADDRESSBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    const STELLAR_MUXED_ADDR: &str = "MUSERADDRESSBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    const BASE_ADDR: &str = "0x1234567890abcdef1234567890abcdef12345678";
+
+    #[test]
+    fn stellar_address_is_valid_for_stellar() {
+        assert!(validate_destination_for_chain(STELLAR_ADDR, Chain::Stellar).is_ok());
+        assert!(validate_destination_for_chain(STELLAR_MUXED_ADDR, Chain::Stellar).is_ok());
+    }
+
+    #[test]
+    fn base_address_is_valid_for_base() {
+        assert!(validate_destination_for_chain(BASE_ADDR, Chain::Base).is_ok());
+    }
+
+    #[test]
+    fn stellar_address_sent_to_base_is_rejected_with_clear_message() {
+        let err = validate_destination_for_chain(STELLAR_ADDR, Chain::Base)
+            .expect_err("Stellar address must be rejected on Base");
+        match err {
+            ApiError::BadRequest(msg) => {
+                assert!(msg.contains("Stellar"), "message should mention Stellar: {msg}");
+                assert!(msg.contains("0x"), "message should mention 0x: {msg}");
+            }
+            other => panic!("expected BadRequest, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn base_address_sent_to_stellar_is_rejected_with_clear_message() {
+        let err = validate_destination_for_chain(BASE_ADDR, Chain::Stellar)
+            .expect_err("Base address must be rejected on Stellar");
+        match err {
+            ApiError::BadRequest(msg) => {
+                assert!(msg.contains("0x"), "message should mention 0x: {msg}");
+                assert!(msg.contains("G or M"), "message should mention G or M: {msg}");
+            }
+            other => panic!("expected BadRequest, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_destination_is_rejected() {
+        assert!(validate_destination_for_chain("   ", Chain::Base).is_err());
+        assert!(validate_destination_for_chain("", Chain::Stellar).is_err());
+    }
+
+    #[test]
+    fn usdc_withdrawal_can_be_created_on_base_or_stellar() {
+        let (asset, chain) = parse_asset_chain("USDC", "base").expect("USDC on Base");
+        assert_eq!(asset, Asset::Usdc);
+        assert_eq!(chain, Chain::Base);
+        assert!(validate_destination_for_chain(BASE_ADDR, chain).is_ok());
+
+        let (asset, chain) = parse_asset_chain("USDC", "stellar").expect("USDC on Stellar");
+        assert_eq!(asset, Asset::Usdc);
+        assert_eq!(chain, Chain::Stellar);
+        assert!(validate_destination_for_chain(STELLAR_ADDR, chain).is_ok());
     }
 }

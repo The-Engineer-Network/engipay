@@ -14,20 +14,28 @@ pub fn would_exceed_cap(existing: i64, already_saved: bool) -> bool {
 
 /// Refuse a new account beyond the cap. Re-adding an account the user already
 /// has is an update, not a new account, so it is still allowed.
+///
+/// Identity is the generalised payout account tuple
+/// (country, account type, provider, account identifier).
 pub async fn enforce_cap(
     db: &PgPool,
     user_id: Uuid,
-    bank_code: &str,
-    account_number: &str,
+    country: &str,
+    account_type: &str,
+    provider: &str,
+    account_identifier: &str,
 ) -> Result<(), ApiError> {
     let (existing, already_saved): (i64, bool) = sqlx::query_as(
         "SELECT count(*), \
-                COALESCE(bool_or(bank_code = $2 AND account_number = $3), false) \
+                COALESCE(bool_or(country = $2 AND account_type = $3 \
+                                 AND provider = $4 AND account_identifier = $5), false) \
          FROM bank_accounts WHERE user_id = $1",
     )
     .bind(user_id)
-    .bind(bank_code)
-    .bind(account_number)
+    .bind(country)
+    .bind(account_type)
+    .bind(provider)
+    .bind(account_identifier)
     .fetch_one(db)
     .await
     .map_err(|e| ApiError::Internal(anyhow::anyhow!("bank account cap check failed: {e}")))?;

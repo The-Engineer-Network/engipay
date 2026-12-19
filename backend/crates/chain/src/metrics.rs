@@ -37,6 +37,23 @@ pub static DLQ_SIZE: AtomicU64 = AtomicU64::new(0);
 pub static WITHDRAWALS_SENT: AtomicU64 = AtomicU64::new(0);
 pub static WITHDRAWALS_FAILED: AtomicU64 = AtomicU64::new(0);
 
+// ── Treasury rebalance metrics ────────────────────────────────────────────────
+
+/// Current USDC balance held by the Base treasury hot wallet (in micro-USDC).
+pub static TREASURY_USDC_BASE: AtomicU64 = AtomicU64::new(0);
+
+/// Current USDC balance held by the Stellar treasury hot wallet (in micro-USDC).
+pub static TREASURY_USDC_STELLAR: AtomicU64 = AtomicU64::new(0);
+
+/// Total rebalance requests created by the rebalancer since start.
+pub static REBALANCE_REQUESTS_CREATED: AtomicU64 = AtomicU64::new(0);
+
+/// Total rebalance requests approved by an operator since start.
+pub static REBALANCE_REQUESTS_APPROVED: AtomicU64 = AtomicU64::new(0);
+
+/// Total rebalance transfers completed since start.
+pub static REBALANCE_COMPLETED: AtomicU64 = AtomicU64::new(0);
+
 // ── Renderer ─────────────────────────────────────────────────────────────────
 
 /// Renders all metrics in Prometheus text exposition format (version 0.0.4).
@@ -115,6 +132,27 @@ pub fn render() -> String {
         ],
     );
 
+    write_gauge(
+        &mut out,
+        "chain_treasury_usdc_balance",
+        "Current USDC balance of the treasury hot wallet per network (micro-USDC).",
+        &[
+            ("base", TREASURY_USDC_BASE.load(Relaxed)),
+            ("stellar", TREASURY_USDC_STELLAR.load(Relaxed)),
+        ],
+    );
+
+    write_counter(
+        &mut out,
+        "chain_rebalance_requests_total",
+        "Rebalance requests split by lifecycle stage.",
+        &[
+            ("created", REBALANCE_REQUESTS_CREATED.load(Relaxed)),
+            ("approved", REBALANCE_REQUESTS_APPROVED.load(Relaxed)),
+            ("completed", REBALANCE_COMPLETED.load(Relaxed)),
+        ],
+    );
+
     out
 }
 
@@ -170,5 +208,46 @@ mod tests {
 
         // Restore to avoid interfering with other tests.
         DEPOSITS_CREDITED.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn rebalance_metrics_are_rendered() {
+        let output = render();
+        assert!(output.contains("chain_treasury_usdc_balance"));
+        assert!(output.contains("chain_treasury_usdc_balance{route=\"base\"}"));
+        assert!(output.contains("chain_treasury_usdc_balance{route=\"stellar\"}"));
+        assert!(output.contains("chain_rebalance_requests_total"));
+        assert!(output.contains("chain_rebalance_requests_total{route=\"created\"}"));
+        assert!(output.contains("chain_rebalance_requests_total{route=\"approved\"}"));
+        assert!(output.contains("chain_rebalance_requests_total{route=\"completed\"}"));
+    }
+
+    #[test]
+    fn rebalance_counter_increments_are_visible_in_render() {
+        let before = REBALANCE_REQUESTS_CREATED.load(Ordering::Relaxed);
+        REBALANCE_REQUESTS_CREATED.fetch_add(1, Ordering::Relaxed);
+        let after = REBALANCE_REQUESTS_CREATED.load(Ordering::Relaxed);
+        assert_eq!(after, before + 1, "counter must increment");
+
+        let output = render();
+        assert!(
+            output.contains(&format!(
+                "chain_rebalance_requests_total{{route=\"created\"}} {after}"
+            )),
+            "rendered output must reflect incremented rebalance counter"
+        );
+
+        REBALANCE_REQUESTS_CREATED.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn treasury_balance_gauge_is_visible_in_render() {
+        TREASURY_USDC_BASE.store(1_234_567, Ordering::Relaxed);
+        let output = render();
+        assert!(
+            output.contains("chain_treasury_usdc_balance{route=\"base\"} 1234567"),
+            "rendered output must reflect treasury balance gauge"
+        );
+        TREASURY_USDC_BASE.store(0, Ordering::Relaxed);
     }
 }

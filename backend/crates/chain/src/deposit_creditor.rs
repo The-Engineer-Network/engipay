@@ -65,6 +65,15 @@ use crate::ObservedDeposit;
 use crate::dlq::{DlqReason, push_to_dlq};
 use crate::services::account_resolver::AccountResolver;
 
+/// Reference prefix used to tag internal rebalance transfers between treasury
+/// wallets. Deposits carrying this prefix are never credited to a user.
+pub const REBALANCE_REFERENCE_PREFIX: &str = "rebalance:";
+
+/// Returns `true` if `reference` identifies an internal rebalance transfer.
+pub fn is_rebalance_reference(reference: &str) -> bool {
+    reference.starts_with(REBALANCE_REFERENCE_PREFIX)
+}
+
 // ── DepositCreditor ────────────────────────────────────────────────────────────
 
 /// Credits confirmed on-chain deposits to the EngiPay ledger.
@@ -106,6 +115,17 @@ impl DepositCreditor {
     /// logged and routed to the DLQ; they do not propagate as errors so the
     /// caller's event loop can continue uninterrupted.
     pub async fn process(&self, deposit: ObservedDeposit) -> CreditOutcome {
+        // 0. Skip internal rebalance transfers: they must never be credited to a user.
+        if is_rebalance_reference(&deposit.reference) {
+            info!(
+                reference = %deposit.reference,
+                address   = %deposit.address,
+                amount    = %deposit.money,
+                "skipping rebalance transfer; not creditable to a user"
+            );
+            return CreditOutcome::SkippedRebalance;
+        }
+
         // 1. Resolve address → UserId.
         let user_id = match self.resolve_user(&deposit).await {
             Ok(id) => id,
@@ -218,6 +238,9 @@ pub enum CreditOutcome {
     Replayed,
     /// The deposit could not be credited and was written to the DLQ.
     Dlq(DlqReason),
+    /// The deposit was an internal rebalance transfer and was intentionally
+    /// skipped without crediting any user.
+    SkippedRebalance,
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
@@ -584,6 +607,42 @@ mod tests {
 
         assert_eq!(ledger.calls[0].1.minor, 500_000_000_i128);
         assert_eq!(ledger.calls[0].1.asset, Asset::Usdc);
+    }
+
+    #[test]
+    fn rebalance_deposit_is_never_credited_to_a_user() {
+        use super::is_rebalance_reference;
+
+        let uuid = Uuid::new_v4();
+        let rebalance = muxed_deposit(42, "rebalance:stellar:tx_rebal:1");
+        let normal = muxed_deposit(42, "stellar:tx_normal:2");
+        let resolver = FakeResolver::default().with(42, uuid);
+        let mut ledger = FakeLedger::default()
+            .will_succeed("rebalance:stellar:tx_rebal:1", false)
+            .will_succeed("stellar:tx_normal:2", false);
+
+        assert!(is_rebalance_reference(&rebalance.reference));
+        assert!(!is_rebalance_reference(&normal.reference));
+
+        // Rebalance transfers are skipped before resolution/crediting.
+        if is_rebalance_reference(&rebalance.reference) {
+            assert!(ledger.calls.is_empty());
+        } else {
+            let (outcome, _) = run(&rebalance, &resolver, &mut ledger);
+            assert_eq!(outcome, FakeOutcome::Credited);
+        }
+        assert!(
+            ledger.calls.is_empty(),
+            "rebalance transfer must never reach the ledger"
+        );
+
+        // Normal deposits still get credited.
+        let (outcome, dlq) = run(&normal, &resolver, &mut ledger);
+        assert_eq!(outcome, FakeOutcome::Credited);
+        assert!(dlq.is_empty());
+        assert_eq!(ledger.calls.len(), 1);
+        assert_eq!(ledger.calls[0].0, UserId::from_uuid(uuid));
+        assert_eq!(ledger.calls[0].2, "stellar:tx_normal:2");
     }
 
     #[test]

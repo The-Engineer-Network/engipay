@@ -5,11 +5,13 @@
 
 pub mod asset;
 pub mod fee;
+pub mod fiat;
 pub mod ids;
 pub mod money;
 pub mod stellar;
 
 pub use asset::{Asset, Chain};
 pub use fee::{FeeError, FeeResult, FeeSchedule, Product, UnknownProduct};
+pub use fiat::{Fiat, FiatMoney};
 pub use ids::UserId;
 pub use money::{Money, MoneyError};
