@@ -1,8 +1,8 @@
-//! Naira buy quotes and orders.
+//! Buy quotes and orders for Naira, Cedi and Shilling.
 //!
 //! A quote prices a buy from configured terms and is valid for a short time.
 //! An order is created from a live quote, once. Orders wait in
-//! `awaiting_partner` because no Naira partner is connected yet: no payment is
+//! `awaiting_partner` because no local partner is connected yet: no payment is
 //! taken, no payment instructions are issued and the ledger is not touched.
 
 use axum::extract::{Path, State};
@@ -27,7 +27,61 @@ pub fn routes() -> Router<AppState> {
         .route("/buy/orders/{id}", get(get_order))
 }
 
-const NOT_CONFIGURED: &str = "Buying with Naira is not available yet: pricing has not been set up.";
+const NOT_CONFIGURED: &str = "Buying is not available yet: pricing has not been set up.";
+
+/// Local currencies a buy can be quoted in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuyCurrency {
+    Ngn,
+    Ghs,
+    Kes,
+}
+
+impl BuyCurrency {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_uppercase().as_str() {
+            "NGN" => Some(Self::Ngn),
+            "GHS" => Some(Self::Ghs),
+            "KES" => Some(Self::Kes),
+            _ => None,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Ngn => "NGN",
+            Self::Ghs => "GHS",
+            Self::Kes => "KES",
+        }
+    }
+
+    /// Number of minor units in one whole unit of the currency.
+    pub fn minor_units(self) -> i128 {
+        match self {
+            Self::Ngn => 100,
+            Self::Ghs => 100,
+            Self::Kes => 100,
+        }
+    }
+
+    /// Human label used in error messages.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ngn => "Naira",
+            Self::Ghs => "Cedi",
+            Self::Kes => "Shilling",
+        }
+    }
+
+    /// Payment methods available in the currency's country.
+    pub fn payment_methods(self) -> &'static [&'static str] {
+        match self {
+            Self::Ngn => &["bank_transfer"],
+            Self::Ghs => &["momo", "bank_transfer"],
+            Self::Kes => &["momo", "bank_transfer"],
+        }
+    }
+}
 
 // ── Request / response types ──────────────────────────────────────────────────
 
@@ -35,7 +89,10 @@ const NOT_CONFIGURED: &str = "Buying with Naira is not available yet: pricing ha
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuoteRequest {
-    /// Naira the user pays, as typed: "5000" or "5,000.50".
+    /// Local currency the user pays in: "NGN", "GHS" or "KES". Defaults to NGN.
+    #[serde(default)]
+    pub currency: Option<String>,
+    /// Amount the user pays, as typed: "5000" or "5,000.50".
     pub naira_amount: String,
     pub asset: Asset,
 }
@@ -45,17 +102,21 @@ pub struct QuoteRequest {
 pub struct QuoteResponse {
     pub id: Uuid,
     pub asset: Asset,
-    /// Naira paid, in kobo.
+    /// Local currency the quote is priced in.
+    pub currency: &'static str,
+    /// Amount paid, in the currency's minor units.
     pub naira_kobo: String,
-    /// Fee taken from the Naira, in kobo.
+    /// Fee taken from the amount, in the currency's minor units.
     pub fee_kobo: String,
     /// Asset the user receives, as a fixed-point decimal.
     pub receive: String,
     pub receive_decimals: u32,
-    /// Kobo per whole unit of the asset at this quote.
+    /// Minor units per whole unit of the asset at this quote.
     pub kobo_per_unit: String,
-    /// Price source identifier used for the configured Naira rate.
+    /// Price source identifier used for the configured rate.
     pub price_sources: Vec<String>,
+    /// Payment methods available in the quote's country.
+    pub payment_methods: Vec<&'static str>,
     /// RFC 3339 instant after which the quote can no longer be used.
     pub expires_at: String,
 }
@@ -100,11 +161,13 @@ async fn create_quote(
         .as_ref()
         .ok_or(ApiError::DatabaseUnavailable)?;
 
-    // No rate or fee configured means no quote. The rate is never invented.
-    let (Some(kobo_per_unit), Some(fee_bps)) =
-        (state.config.buy_kobo_per_usdc, state.config.buy_fee_bps)
-    else {
-        return Err(ApiError::Unavailable(NOT_CONFIGURED.to_string()));
+    let currency = match req.currency.as_deref() {
+        None => BuyCurrency::Ngn,
+        Some(code) => BuyCurrency::parse(code).ok_or_else(|| {
+            ApiError::BadRequest(
+                "Unsupported currency. Use NGN, GHS or KES.".to_string(),
+            )
+        })?,
     };
 
     if req.asset != Asset::Usdc {
@@ -113,8 +176,18 @@ async fn create_quote(
         ));
     }
 
+    // No rate or fee configured means no quote. The rate is never invented.
+    let (Some(kobo_per_unit), Some(fee_bps)) =
+        (state.config.buy_kobo_per_usdc, state.config.buy_fee_bps)
+    else {
+        return Err(ApiError::Unavailable(NOT_CONFIGURED.to_string()));
+    };
+
     let naira_kobo = buy::parse_naira_to_kobo(&req.naira_amount).ok_or_else(|| {
-        ApiError::BadRequest("Enter a Naira amount such as 5000 or 5000.50.".to_string())
+        ApiError::BadRequest(format!(
+            "Enter a {} amount such as 5000 or 5000.50.",
+            currency.label()
+        ))
     })?;
 
     let terms = Terms {
@@ -148,12 +221,14 @@ async fn create_quote(
     let response = QuoteResponse {
         id: row.try_get("id").map_err(db_error)?,
         asset: Asset::Usdc,
+        currency: currency.code(),
         naira_kobo: priced.naira_kobo.to_string(),
         fee_kobo: priced.fee_kobo.to_string(),
         receive: buy::format_fixed(priced.receive_minor, Asset::Usdc.decimals()),
         receive_decimals: Asset::Usdc.decimals(),
         kobo_per_unit: kobo_per_unit.to_string(),
         price_sources: vec!["configured-env".to_owned()],
+        payment_methods: currency.payment_methods().to_vec(),
         expires_at: row.try_get("expires_at").map_err(db_error)?,
     };
     Ok((StatusCode::CREATED, Json(response)))
@@ -241,7 +316,7 @@ async fn create_order(
             id,
             quote_id: req.quote_id,
             status: "awaiting_partner",
-            message: "Your order is saved. Payment instructions will appear here once a Naira partner is connected. No money has been taken.",
+            message: "Your order is saved. Payment instructions will appear here once a local partner is connected. No money has been taken.",
             receipt,
         }),
     ))
@@ -498,5 +573,98 @@ mod tests {
         assert_eq!(order["status"], "awaiting_partner");
         assert!(order["id"].as_str().is_some());
         assert!(order["receipt"].is_object(), "{order}");
+    }
+
+    // ── GHS and KES quotes ────────────────────────────────────────────────────
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL"]
+    async fn a_ghs_quote_then_an_order_succeeds() {
+        let (app, pool) = db_app().await;
+        let token = user(&pool).await;
+
+        let (status, quote) = post(
+            &app,
+            "/v1/buy/quotes",
+            Some(&token),
+            json!({ "currency": "GHS", "naira_amount": "500", "asset": "USDC" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{quote}");
+        assert_eq!(quote["currency"], "GHS");
+        assert_eq!(quote["asset"], "USDC");
+        assert_eq!(quote["naira_kobo"], "50000");
+        assert_eq!(quote["fee_kobo"], "500");
+        assert_eq!(quote["receive"], "0.3300000");
+        assert_eq!(quote["kobo_per_unit"], KOBO_PER_USDC.to_string());
+        let methods = quote["payment_methods"].as_array().unwrap();
+        assert!(methods.iter().any(|m| m == "momo"), "{quote}");
+        let quote_id = quote["id"].as_str().unwrap().to_owned();
+
+        let (status, order) = post(
+            &app,
+            "/v1/buy/orders",
+            Some(&token),
+            json!({ "quote_id": quote_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{order}");
+        assert_eq!(order["quote_id"], quote_id);
+        assert_eq!(order["status"], "awaiting_partner");
+        assert!(order["receipt"].is_object(), "{order}");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL"]
+    async fn a_kes_quote_then_an_order_succeeds() {
+        let (app, pool) = db_app().await;
+        let token = user(&pool).await;
+
+        let (status, quote) = post(
+            &app,
+            "/v1/buy/quotes",
+            Some(&token),
+            json!({ "currency": "KES", "naira_amount": "1,500", "asset": "USDC" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{quote}");
+        assert_eq!(quote["currency"], "KES");
+        assert_eq!(quote["asset"], "USDC");
+        assert_eq!(quote["naira_kobo"], "150000");
+        assert_eq!(quote["fee_kobo"], "1500");
+        assert_eq!(quote["receive"], "0.9900000");
+        assert_eq!(quote["kobo_per_unit"], KOBO_PER_USDC.to_string());
+        let methods = quote["payment_methods"].as_array().unwrap();
+        assert!(methods.iter().any(|m| m == "momo"), "{quote}");
+        let quote_id = quote["id"].as_str().unwrap().to_owned();
+
+        let (status, order) = post(
+            &app,
+            "/v1/buy/orders",
+            Some(&token),
+            json!({ "quote_id": quote_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{order}");
+        assert_eq!(order["quote_id"], quote_id);
+        assert_eq!(order["status"], "awaiting_partner");
+        assert!(order["receipt"].is_object(), "{order}");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL"]
+    async fn an_unsupported_currency_is_400() {
+        let (app, pool) = db_app().await;
+        let token = user(&pool).await;
+
+        let (status, body) = post(
+            &app,
+            "/v1/buy/quotes",
+            Some(&token),
+            json!({ "currency": "USD", "naira_amount": "5000", "asset": "USDC" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "bad_request");
     }
 }
