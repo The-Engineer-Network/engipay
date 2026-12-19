@@ -173,7 +173,7 @@ async fn get_balances(
     Query(params): Query<BalancesQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let user_id = auth.user_id(state.config.jwt_secret.as_bytes())?;
-    let db_router = DatabaseRouter::new(state.database.clone(), state.replica_database.clone());
+    let mut db_router = DatabaseRouter::new(state.database.clone(), state.replica_database.clone());
 
     let balances = db_router
         .read_with_fallback(|pool| async move {

@@ -6,10 +6,11 @@
 ///   the endpoint tolerates potential lag. Otherwise fall back to primary.
 /// - If the replica is unavailable, always fall back to primary.
 /// - Track replica lag to make routing decisions.
-use std::sync::Arc;
+use std::future::Future;
 use std::time::{Duration, Instant};
+
 use sqlx::PgPool;
-use tracing::{info, warn, instrument};
+use tracing::{info, instrument, warn};
 
 /// Represents the health and lag status of a replica database.
 #[derive(Debug, Clone)]
@@ -133,15 +134,20 @@ impl DatabaseRouter {
 
     /// Execute a read query with automatic fallback to primary if replica is unavailable.
     #[instrument(skip(self, query_fn))]
-    pub async fn read_with_fallback<F, T>(&self, query_fn: F, is_money_operation: bool) -> Result<T, sqlx::Error>
+    pub async fn read_with_fallback<F, Fut, T>(
+        &mut self,
+        query_fn: F,
+        is_money_operation: bool,
+    ) -> Result<T, sqlx::Error>
     where
-        F: FnOnce(&PgPool) -> impl Future<Output = Result<T, sqlx::Error>> + Send,
+        F: FnOnce(&PgPool) -> Fut + Send,
+        Fut: Future<Output = Result<T, sqlx::Error>> + Send,
     {
-        let status = self.check_replica_status().await;
+        self.check_replica_status().await;
         let use_replica = self.should_use_replica(5.0, is_money_operation); // 5 second tolerance
-        
+
         let pool = self.get_pool_for_read(use_replica);
-        
+
         if let Some(pool) = pool {
             info!("Executing read query on {}", if use_replica { "replica" } else { "primary" });
             query_fn(pool).await
@@ -158,22 +164,23 @@ impl DatabaseRouter {
 
     /// Execute a write query always on the primary pool.
     #[instrument(skip(self, write_fn))]
-    pub async fn write_with_primary<F, T>(&self, write_fn: F) -> Result<T, sqlx::Error>
+    pub async fn write_with_primary<F, Fut, T>(&self, write_fn: F) -> Result<T, sqlx::Error>
     where
-        F: FnOnce(&PgPool) -> impl Future<Output = Result<T, sqlx::Error>> + Send,
+        F: FnOnce(&PgPool) -> Fut + Send,
+        Fut: Future<Output = Result<T, sqlx::Error>> + Send,
     {
-        let primary = self.primary_pool.as_ref()
-            .ok_or_else(|| sqlx::Error::PoolNotInitialized)??;
-        
+        let primary = self
+            .primary_pool
+            .as_ref()
+            .ok_or_else(|| sqlx::Error::PoolNotInitialized)?;
+
         info!("Executing write query on primary");
         write_fn(primary).await
     }
 
     async fn check_replica_availability(&self, pool: &PgPool) -> Result<ReplicaStatus, sqlx::Error> {
         // Try a simple query to verify the replica is accessible
-        let result = sqlx::query("SELECT 1 AS healthy")
-            .fetch_one(pool)
-            .await?;
+        sqlx::query("SELECT 1 AS healthy").fetch_one(pool).await?;
         
         // Check replication lag if possible (PostgreSQL specific)
         // We try to get the difference between primary and replica commit timestamps
