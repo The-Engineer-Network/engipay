@@ -275,3 +275,25 @@ You now have a working session token that you can use to test all authenticated 
 ```javascript
 localStorage.setItem('engipay-token', 'your-token-here');
 ```
+
+## k6 Load Tests
+
+Run the balance, transaction and transfer load tests against local Docker
+Compose. The scripts and deterministic seed users live in `loadtest/`; see
+`loadtest/README.md` for full setup and baseline instructions.
+
+```bash
+cd backend
+POSTGRES_PASSWORD='ci-only-not-a-secret' JWT_SECRET='loadtest-only-secret-change-me' \
+  docker compose -f docker-compose.yml -f ../loadtest/docker-compose.loadtest.yml up -d --wait postgres api
+./../loadtest/seed.sh
+
+cd ..
+k6 run loadtest/balances.js
+k6 run loadtest/transactions.js
+k6 run loadtest/transfers.js
+```
+
+Each script requires p95 HTTP duration below 500 ms and an HTTP error rate below
+1%. Reset the stack with `docker compose ... down -v` before seeding if you need
+a clean ledger.
