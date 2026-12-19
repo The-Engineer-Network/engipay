@@ -90,6 +90,319 @@ pub fn format_fixed(minor: i128, decimals: u32) -> String {
     )
 }
 
+/// Payment instructions returned by a ramp partner for a buy order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaymentInstructions {
+    /// A bank transfer the user must make, with the reference to quote.
+    BankTransfer {
+        bank_name: String,
+        account_number: String,
+        account_name: String,
+        reference: String,
+    },
+    /// A hosted checkout page the user must complete.
+    CheckoutLink { url: String },
+}
+
+/// Result of asking a partner whether an order has been paid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaymentStatus {
+    Pending,
+    Confirmed,
+}
+
+/// Errors a ramp partner can return.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PartnerError {
+    /// The partner could not be reached or returned an unusable response.
+    Unavailable(String),
+    /// The partner rejected the request (bad amount, unknown reference, ...).
+    Rejected(String),
+}
+
+impl std::fmt::Display for PartnerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PartnerError::Unavailable(msg) => write!(f, "ramp partner unavailable: {msg}"),
+            PartnerError::Rejected(msg) => write!(f, "ramp partner rejected request: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for PartnerError {}
+
+/// The partner interface the buy flow depends on (#404).
+///
+/// Implementations must be idempotent on `confirm_payment`: asking twice for
+/// the same reference must not take payment twice.
+#[async_trait::async_trait]
+pub trait RampPartner: Send + Sync {
+    /// Asks the partner for payment instructions for an order.
+    async fn request_payment_instructions(
+        &self,
+        reference: &str,
+        naira_kobo: i128,
+    ) -> Result<PaymentInstructions, PartnerError>;
+
+    /// Asks the partner whether the payment for `reference` has settled.
+    async fn confirm_payment(&self, reference: &str) -> Result<PaymentStatus, PartnerError>;
+}
+
+/// A partner that always reports payment as confirmed. Used by tests and by
+/// sandbox runs where no real provider is configured.
+#[derive(Debug, Default, Clone)]
+pub struct FakeRampPartner;
+
+#[async_trait::async_trait]
+impl RampPartner for FakeRampPartner {
+    async fn request_payment_instructions(
+        &self,
+        reference: &str,
+        _naira_kobo: i128,
+    ) -> Result<PaymentInstructions, PartnerError> {
+        Ok(PaymentInstructions::BankTransfer {
+            bank_name: "Fake Bank".to_string(),
+            account_number: "0000000000".to_string(),
+            account_name: "Fake Ramp Partner".to_string(),
+            reference: reference.to_string(),
+        })
+    }
+
+    async fn confirm_payment(&self, _reference: &str) -> Result<PaymentStatus, PartnerError> {
+        Ok(PaymentStatus::Confirmed)
+    }
+}
+
+/// Sandbox HTTP adapter for a ramp provider. Talks to a configurable base URL
+/// over JSON; the provider's sandbox is expected to expose:
+///
+/// - `POST {base_url}/payments` with `{ "reference", "amount_kobo" }` returning
+///   `{ "bank_name", "account_number", "account_name" }` or `{ "checkout_url" }`.
+/// - `GET {base_url}/payments/{reference}` returning `{ "status": "pending" | "confirmed" }`.
+#[derive(Debug, Clone)]
+pub struct SandboxRampPartner {
+    base_url: String,
+    api_key: String,
+    client: reqwest::Client,
+}
+
+impl SandboxRampPartner {
+    pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            api_key: api_key.into(),
+            client: reqwest::Client::new(),
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct SandboxInstructionsResponse {
+    bank_name: Option<String>,
+    account_number: Option<String>,
+    account_name: Option<String>,
+    checkout_url: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct SandboxStatusResponse {
+    status: String,
+}
+
+#[async_trait::async_trait]
+impl RampPartner for SandboxRampPartner {
+    async fn request_payment_instructions(
+        &self,
+        reference: &str,
+        naira_kobo: i128,
+    ) -> Result<PaymentInstructions, PartnerError> {
+        let url = format!("{}/payments", self.base_url);
+        let body = serde_json::json!({
+            "reference": reference,
+            "amount_kobo": naira_kobo.to_string(),
+        });
+        let response = self
+            .client
+            .post(&url)
+            .bearer_auth(&self.api_key)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| PartnerError::Unavailable(e.to_string()))?;
+        if !response.status().is_success() {
+            return Err(PartnerError::Rejected(format!(
+                "status {}",
+                response.status()
+            )));
+        }
+        let parsed: SandboxInstructionsResponse = response
+            .json()
+            .await
+            .map_err(|e| PartnerError::Unavailable(e.to_string()))?;
+        if let Some(url) = parsed.checkout_url {
+            return Ok(PaymentInstructions::CheckoutLink { url });
+        }
+        match (
+            parsed.bank_name,
+            parsed.account_number,
+            parsed.account_name,
+        ) {
+            (Some(bank_name), Some(account_number), Some(account_name)) => {
+                Ok(PaymentInstructions::BankTransfer {
+                    bank_name,
+                    account_number,
+                    account_name,
+                    reference: reference.to_string(),
+                })
+            }
+            _ => Err(PartnerError::Unavailable(
+                "partner returned neither checkout link nor bank details".to_string(),
+            )),
+        }
+    }
+
+    async fn confirm_payment(&self, reference: &str) -> Result<PaymentStatus, PartnerError> {
+        let url = format!("{}/payments/{}", self.base_url, reference);
+        let response = self
+            .client
+            .get(&url)
+            .bearer_auth(&self.api_key)
+            .send()
+            .await
+            .map_err(|e| PartnerError::Unavailable(e.to_string()))?;
+        if !response.status().is_success() {
+            return Err(PartnerError::Rejected(format!(
+                "status {}",
+                response.status()
+            )));
+        }
+        let parsed: SandboxStatusResponse = response
+            .json()
+            .await
+            .map_err(|e| PartnerError::Unavailable(e.to_string()))?;
+        match parsed.status.as_str() {
+            "confirmed" => Ok(PaymentStatus::Confirmed),
+            "pending" => Ok(PaymentStatus::Pending),
+            other => Err(PartnerError::Unavailable(format!(
+                "unknown partner status {other:?}"
+            ))),
+        }
+    }
+}
+
+/// The ledger operation the buy flow needs to credit crypto once an order is
+/// paid. Implemented by the API's ledger client; tests use a fake.
+#[async_trait::async_trait]
+pub trait LedgerCredit: Send + Sync {
+    /// Credits `amount_minor` of `asset` to `user_id`, keyed by `reference` so
+    /// a retry cannot credit twice.
+    async fn credit(
+        &self,
+        user_id: uuid::Uuid,
+        asset: &str,
+        amount_minor: i128,
+        reference: &str,
+    ) -> Result<(), String>;
+}
+
+/// Persistence the buy flow needs. Kept as a trait so the service can be
+/// tested with an in-memory store.
+#[async_trait::async_trait]
+pub trait BuyStore: Send + Sync {
+    /// Records the payment instructions for an order that is awaiting payment.
+    async fn save_payment_instructions(
+        &self,
+        order_id: uuid::Uuid,
+        instructions: &PaymentInstructions,
+    ) -> Result<(), String>;
+
+    /// Marks an order completed if it is still awaiting payment. Returns
+    /// `true` when this call performed the transition, `false` when the order
+    /// was already completed (or not found).
+    async fn complete_if_awaiting(&self, order_id: uuid::Uuid) -> Result<bool, String>;
+}
+
+/// An order as the buy service sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuyOrder {
+    pub id: uuid::Uuid,
+    pub user_id: uuid::Uuid,
+    pub asset: String,
+    pub naira_kobo: i128,
+    pub receive_minor: i128,
+    pub reference: String,
+}
+
+/// The buy service: asks the partner for instructions on creation and credits
+/// the ledger exactly once when the partner confirms payment.
+pub struct BuyService<P, L, S> {
+    partner: P,
+    ledger: L,
+    store: S,
+}
+
+impl<P, L, S> BuyService<P, L, S>
+where
+    P: RampPartner,
+    L: LedgerCredit,
+    S: BuyStore,
+{
+    pub fn new(partner: P, ledger: L, store: S) -> Self {
+        Self {
+            partner,
+            ledger,
+            store,
+        }
+    }
+
+    /// Called when an order is created. Asks the partner for payment
+    /// instructions and persists them so the user can pay.
+    pub async fn on_order_created(
+        &self,
+        order: &BuyOrder,
+    ) -> Result<PaymentInstructions, PartnerError> {
+        let instructions = self
+            .partner
+            .request_payment_instructions(&order.reference, order.naira_kobo)
+            .await?;
+        self.store
+            .save_payment_instructions(order.id, &instructions)
+            .await
+            .map_err(PartnerError::Unavailable)?;
+        Ok(instructions)
+    }
+
+    /// Called when the partner reports payment (webhook or poll). Credits the
+    /// ledger once and moves the order from `awaiting_partner` to `completed`.
+    /// Safe to call repeatedly: only the first call credits.
+    pub async fn on_payment_confirmed(&self, order: &BuyOrder) -> Result<bool, PartnerError> {
+        match self.partner.confirm_payment(&order.reference).await? {
+            PaymentStatus::Pending => Ok(false),
+            PaymentStatus::Confirmed => {
+                let transitioned = self
+                    .store
+                    .complete_if_awaiting(order.id)
+                    .await
+                    .map_err(PartnerError::Unavailable)?;
+                if !transitioned {
+                    return Ok(false);
+                }
+                self.ledger
+                    .credit(
+                        order.user_id,
+                        &order.asset,
+                        order.receive_minor,
+                        &order.reference,
+                    )
+                    .await
+                    .map_err(PartnerError::Unavailable)?;
+                Ok(true)
+            }
+        }
+    }
+}
+=======
+
 #[cfg(test)]
 mod tests {
     use super::*;

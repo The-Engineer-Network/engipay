@@ -29,24 +29,34 @@ export default function AppLayout({ children }: { children: ReactNode }) {
       <AccountFrozenBanner />
 
       {/* Extra bottom padding on phones so the bottom bar never covers content. */}
-      <main className="container py-8 pb-28 md:pb-8">
+      <main id="main-content" className="container py-8 pb-28 md:pb-8">
         {!mounted || isConnecting ? (
-          <div className="h-64 animate-pulse rounded-lg border border-border bg-card" />
+          <div
+            role="status"
+            aria-live="polite"
+            aria-label="Loading your account"
+            className="h-64 animate-pulse rounded-lg border border-border bg-card"
+          />
         ) : isConnected ? (
           children
         ) : (
-          <div className="glass-panel mx-auto flex max-w-md flex-col items-center gap-4 p-10 text-center">
+          <section
+            aria-labelledby="connect-wallet-heading"
+            className="glass-panel mx-auto flex max-w-md flex-col items-center gap-4 p-10 text-center"
+          >
             <span className="pulse-ring flex h-12 w-12 items-center justify-center rounded-full bg-primary/10 text-primary">
               <Wallet className="h-5 w-5" aria-hidden="true" />
             </span>
             <div>
-              <h2 className="text-lg font-semibold">Connect your wallet</h2>
+              <h1 id="connect-wallet-heading" className="text-lg font-semibold">
+                Connect your wallet
+              </h1>
               <p className="mt-1.5 text-sm text-muted-foreground">
                 Connect a wallet to see your balances and start sending.
               </p>
             </div>
             <ConnectWalletButton />
-          </div>
+          </section>
         )}
       </main>
 

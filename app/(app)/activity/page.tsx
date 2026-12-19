@@ -7,9 +7,9 @@ import { TransactionDetailsSheet } from "@/components/app/TransactionDetailsShee
 import { ActivityFilters } from "@/components/app/ActivityFilters"
 import { useEngiPayTransactions } from "@/hooks/use-engipay-transactions"
 import type { EngiPayTransaction } from "@/hooks/use-engipay-transactions"
-import { ArrowUpRight, ArrowDownLeft, Receipt, Loader2, ExternalLink } from "lucide-react"
+import { ArrowUpRight, ArrowDownLeft, Receipt, Loader2, ExternalLink, Download } from "lucide-react"
 import { cn } from "@/lib/utils"
-import { useState, useEffect } from "react"
+import { useState, useEffect, useRef, useCallback } from "react"
 import { useSearchParams, useRouter } from "next/navigation"
 
 export default function ActivityPage() {
@@ -50,6 +50,71 @@ export default function ActivityPage() {
     setIsDetailsOpen(true)
   }
 
+  const loadMoreRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    const node = loadMoreRef.current
+    if (!node || !hasMore) return
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting && hasMore && !isLoadingMore) {
+          loadMore()
+        }
+      },
+      { rootMargin: "200px" }
+    )
+
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [hasMore, isLoadingMore, loadMore])
+
+  const handleExportCsv = useCallback(() => {
+    const escapeCsv = (value: unknown) => {
+      const str = value == null ? "" : String(value)
+      return /[",\n\r]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str
+    }
+
+    const headers = [
+      "id",
+      "created_at",
+      "type",
+      "description",
+      "direction",
+      "amount",
+      "asset",
+      "status",
+      "tx_hash",
+    ]
+
+    const rows = transactions.map((tx) =>
+      [
+        tx.id,
+        tx.created_at,
+        tx.type,
+        tx.description ?? "",
+        tx.direction,
+        tx.amount,
+        tx.asset,
+        tx.status,
+        tx.tx_hash ?? "",
+      ]
+        .map(escapeCsv)
+        .join(",")
+    )
+
+    const csv = [headers.join(","), ...rows].join("\r\n")
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement("a")
+    link.href = url
+    link.download = "activity.csv"
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+    URL.revokeObjectURL(url)
+  }, [transactions])
+
   return (
     <div className="mx-auto max-w-2xl">
       <PageHeader
@@ -65,6 +130,20 @@ export default function ActivityPage() {
         onStartDateChange={setStartDate}
         onEndDateChange={setEndDate}
       />
+
+      {transactions.length > 0 && (
+        <div className="mb-4 flex justify-end">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={handleExportCsv}
+            className="rounded-full"
+          >
+            <Download className="mr-2 h-4 w-4" />
+            Export CSV
+          </Button>
+        </div>
+      )}
 
       {error && (
         <div className="mb-6 rounded-lg border border-destructive/30 bg-destructive/10 p-4 text-sm text-destructive">
@@ -156,23 +235,22 @@ export default function ActivityPage() {
           </ul>
 
           {hasMore && (
-            <div className="pt-2 text-center">
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={loadMore}
-                disabled={isLoadingMore}
-                className="rounded-full"
-              >
-                {isLoadingMore ? (
-                  <>
-                    <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                    Loading...
-                  </>
-                ) : (
-                  "Load older activity"
-                )}
-              </Button>
+            <div ref={loadMoreRef} className="pt-2 text-center">
+              {isLoadingMore ? (
+                <span className="inline-flex items-center text-sm text-muted-foreground">
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                  Loading...
+                </span>
+              ) : (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={loadMore}
+                  className="rounded-full"
+                >
+                  Load older activity
+                </Button>
+              )}
             </div>
           )}
         </div>

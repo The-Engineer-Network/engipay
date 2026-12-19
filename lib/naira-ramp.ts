@@ -139,3 +139,48 @@ export function getSep24StatusLabel(status: string): { label: string; descriptio
       }
   }
 }
+
+/**
+ * A transaction can be continued when it is not in a terminal state, i.e. the
+ * user still has an interactive step (or anchor processing) to finish.
+ */
+export function canContinueSep24Transaction(status: string): boolean {
+  return !isSep24Terminal(status)
+}
+
+/**
+ * Builds the link the user can follow to resume an unfinished anchor flow.
+ * Returns null when the transaction can no longer be continued.
+ */
+export function getSep24ResumeUrl(
+  transaction: { id: string; status: string; more_info_url?: string | null },
+  direction: "deposit" | "withdrawal",
+): string | null {
+  if (!canContinueSep24Transaction(transaction.status)) return null
+  if (transaction.more_info_url) return transaction.more_info_url
+  const base = direction === "deposit" ? "/buy" : "/sell"
+  return `${base}?transaction=${encodeURIComponent(transaction.id)}`
+}
+
+/**
+ * Coarse grouping of SEP-24 states used by the history list to bucket
+ * transactions into "pending", "completed" and "failed" sections.
+ */
+export type Sep24StatusGroup = "pending" | "completed" | "failed"
+
+export function getSep24StatusGroup(status: string): Sep24StatusGroup {
+  const normalized = status.toLowerCase()
+  if (normalized === "completed") return "completed"
+  if (normalized === "expired" || normalized === "error") return "failed"
+  return "pending"
+}
+
+/**
+ * True when at least one transaction in the list is still pending, meaning the
+ * history list should keep refreshing statuses.
+ */
+export function hasPendingSep24Transactions(
+  transactions: Array<{ status: string }>,
+): boolean {
+  return transactions.some((t) => getSep24StatusGroup(t.status) === "pending")
+}

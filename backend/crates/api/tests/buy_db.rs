@@ -125,7 +125,7 @@ async fn a_quote_becomes_one_order_and_cannot_be_reused() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{order}");
-    assert_eq!(order["status"], "awaiting_partner");
+    assert_eq!(order["status"], "awaiting_payment");
 
     let (status, again) = post(
         &app,
@@ -184,7 +184,7 @@ async fn an_owner_can_read_their_order_status_and_expiry() {
     assert_eq!(body["id"], order_id);
     assert_eq!(body["quote_id"], quote_id);
     // The status is the one stored on the order, not a client guess.
-    assert_eq!(body["status"], "awaiting_partner");
+    assert_eq!(body["status"], "awaiting_payment");
     // The expiry is the quote's, so the screen can show how long the rate holds.
     assert_eq!(body["expires_at"], quote_body["expires_at"]);
 }
@@ -234,4 +234,73 @@ async fn another_users_quote_is_not_found() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn a_sandbox_buy_returns_payment_instructions_and_completes_once() {
+    let (app, pool) = setup().await;
+    let (user_id, token) = user(&pool).await;
+
+    let (status, quote_body) = quote(&app, &token, "5000").await;
+    assert_eq!(status, StatusCode::CREATED, "{quote_body}");
+    let quote_id = quote_body["id"].as_str().unwrap().to_string();
+
+    let (status, order) = post(
+        &app,
+        "/v1/buy/orders",
+        &token,
+        json!({ "quote_id": quote_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{order}");
+    assert_eq!(order["status"], "awaiting_payment");
+    // The partner's payment instructions are handed back with the order.
+    let instructions = &order["payment_instructions"];
+    assert!(
+        instructions.is_object(),
+        "expected payment instructions, got {instructions}"
+    );
+    assert!(
+        instructions["account_number"].is_string() || instructions["checkout_url"].is_string(),
+        "expected bank details or a checkout link, got {instructions}"
+    );
+    let order_id = order["id"].as_str().unwrap().to_string();
+
+    // The fake partner confirms payment for this order.
+    let (status, confirmed) = post(
+        &app,
+        &format!("/v1/buy/orders/{order_id}/confirm"),
+        &token,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{confirmed}");
+    assert_eq!(confirmed["status"], "completed");
+
+    // Confirmation delivered twice must not credit the balance twice.
+    let (status, again) = post(
+        &app,
+        &format!("/v1/buy/orders/{order_id}/confirm"),
+        &token,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["status"], "completed");
+
+    let (status, body) = get(&app, &format!("/v1/buy/orders/{order_id}"), &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "completed");
+
+    // ₦5,000 less 1% fee at ₦1,500 per USDC is 3.3 USDC, credited exactly once.
+    let balance: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(amount), 0)::bigint FROM ledger_entries \
+         WHERE user_id = $1 AND asset = 'USDC'",
+    )
+    .bind(user_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(balance, 3_300_000);
 }

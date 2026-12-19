@@ -1,9 +1,11 @@
 //! Naira buy quotes and orders.
 //!
 //! A quote prices a buy from configured terms and is valid for a short time.
-//! An order is created from a live quote, once. Orders wait in
-//! `awaiting_partner` because no Naira partner is connected yet: no payment is
-//! taken, no payment instructions are issued and the ledger is not touched.
+//! An order is created from a live quote, once. On creation the configured
+//! ramp partner is asked for payment instructions (bank transfer details or a
+//! checkout link), which are returned to the user. When the partner confirms
+//! payment, the crypto is credited through the ledger exactly once and the
+//! order is completed.
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -18,6 +20,7 @@ use crate::AppState;
 use crate::error::ApiError;
 use crate::routes::auth::AuthUser;
 use crate::services::buy::{self, QUOTE_LIFETIME_SQL, Terms};
+use crate::services::ramp::{PaymentInstructions, RampPartner};
 use crate::services::receipt::{self, Receipt, ReceiptType, SignedReceipt};
 
 pub fn routes() -> Router<AppState> {
@@ -25,6 +28,7 @@ pub fn routes() -> Router<AppState> {
         .route("/buy/quotes", post(create_quote))
         .route("/buy/orders", post(create_order))
         .route("/buy/orders/{id}", get(get_order))
+        .route("/buy/orders/{id}/confirm", post(confirm_order))
 }
 
 const NOT_CONFIGURED: &str = "Buying with Naira is not available yet: pricing has not been set up.";
@@ -73,6 +77,9 @@ pub struct OrderResponse {
     pub quote_id: Uuid,
     pub status: &'static str,
     pub message: &'static str,
+    /// Payment instructions from the ramp partner (bank transfer details or a
+    /// checkout link).
+    pub payment_instructions: PaymentInstructions,
     /// Signed receipt so the order can be verified outside the app.
     pub receipt: SignedReceipt,
 }
@@ -85,6 +92,8 @@ pub struct OrderStatusResponse {
     pub status: String,
     /// RFC 3339 instant after which the order's quote price no longer holds.
     pub expires_at: String,
+    /// Payment instructions from the ramp partner, once issued.
+    pub payment_instructions: Option<PaymentInstructions>,
 }
 
 // ── Handlers ──────────────────────────────────────────────────────────────────
@@ -222,6 +231,33 @@ async fn create_order(
         ));
     };
     let id: Uuid = row.try_get("id").map_err(db_error)?;
+
+    // Ask the partner for payment instructions before committing, so an order
+    // is never left without a way to pay.
+    let partner = state
+        .ramp_partner
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable(NOT_CONFIGURED.to_string()))?;
+    let naira_kobo_i64: i64 = naira_kobo
+        .parse()
+        .map_err(|_| ApiError::Internal(anyhow::anyhow!("invalid naira_kobo on quote")))?;
+    let instructions = partner
+        .create_payment(id, naira_kobo_i64)
+        .await
+        .map_err(|error| {
+            ApiError::Internal(anyhow::anyhow!("ramp partner error: {error}"))
+        })?;
+
+    sqlx::query(
+        "UPDATE buy_orders SET status = 'awaiting_payment', partner_reference = $2 \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(instructions.reference())
+    .execute(&mut *tx)
+    .await
+    .map_err(db_error)?;
+
     tx.commit().await.map_err(db_error)?;
 
     let receipt = Receipt {
@@ -240,11 +276,134 @@ async fn create_order(
         Json(OrderResponse {
             id,
             quote_id: req.quote_id,
-            status: "awaiting_partner",
-            message: "Your order is saved. Payment instructions will appear here once a Naira partner is connected. No money has been taken.",
+            status: "awaiting_payment",
+            message: "Complete the payment using the instructions below. Your USDC is credited once the payment is confirmed.",
+            payment_instructions: instructions,
             receipt,
         }),
     ))
+}
+
+/// Partner confirmation: credits the crypto through the ledger exactly once
+/// and completes the order. Idempotent: a repeated confirmation for an already
+/// completed order returns the current state without crediting again.
+async fn confirm_order(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<OrderStatusResponse>, ApiError> {
+    let user_id = auth.user_id(state.config.jwt_secret.as_bytes())?.as_uuid();
+    let db = state
+        .database
+        .as_ref()
+        .ok_or(ApiError::DatabaseUnavailable)?;
+    let partner = state
+        .ramp_partner
+        .as_ref()
+        .ok_or_else(|| ApiError::Unavailable(NOT_CONFIGURED.to_string()))?;
+
+    let mut tx = db.begin().await.map_err(db_error)?;
+
+    let order = sqlx::query(
+        r#"SELECT o.status AS status,
+                  o.partner_reference AS partner_reference,
+                  q.receive_minor::text AS receive_minor,
+                  q.asset AS asset,
+                  to_char(q.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS expires_at
+           FROM buy_orders o
+           JOIN buy_quotes q ON q.id = o.quote_id
+           WHERE o.id = $1 AND o.user_id = $2
+           FOR UPDATE OF o"#,
+    )
+    .bind(id)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db_error)?
+    .ok_or(ApiError::NotFound)?;
+
+    let status: String = order.try_get("status").map_err(db_error)?;
+    let partner_reference: Option<String> = order.try_get("partner_reference").map_err(db_error)?;
+    let receive_minor: String = order.try_get("receive_minor").map_err(db_error)?;
+    let asset_symbol: String = order.try_get("asset").map_err(db_error)?;
+    let expires_at: String = order.try_get("expires_at").map_err(db_error)?;
+    let asset = Asset::from_symbol(&asset_symbol).ok_or_else(|| {
+        ApiError::Internal(anyhow::anyhow!(
+            "unknown asset on buy quote: {asset_symbol}"
+        ))
+    })?;
+
+    if status == "completed" {
+        tx.commit().await.map_err(db_error)?;
+        return Ok(Json(OrderStatusResponse {
+            id,
+            quote_id: order.try_get("quote_id").unwrap_or_default(),
+            status,
+            expires_at,
+            payment_instructions: None,
+        }));
+    }
+
+    let reference = partner_reference.ok_or_else(|| {
+        ApiError::Conflict("This order has no partner payment to confirm.".to_string())
+    })?;
+    let confirmed = partner
+        .is_payment_confirmed(&reference)
+        .await
+        .map_err(|error| {
+            ApiError::Internal(anyhow::anyhow!("ramp partner error: {error}"))
+        })?;
+    if !confirmed {
+        tx.commit().await.map_err(db_error)?;
+        return Err(ApiError::Conflict(
+            "Payment has not been confirmed by the partner yet.".to_string(),
+        ));
+    }
+
+    let receive_minor_i64: i64 = receive_minor
+        .parse()
+        .map_err(|_| ApiError::Internal(anyhow::anyhow!("invalid receive_minor on quote")))?;
+
+    // Credit through the ledger exactly once, guarded by the order status
+    // transition inside this transaction.
+    let updated = sqlx::query(
+        "UPDATE buy_orders SET status = 'completed' \
+         WHERE id = $1 AND status <> 'completed' RETURNING id",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db_error)?;
+    if updated.is_none() {
+        tx.commit().await.map_err(db_error)?;
+        return Ok(Json(OrderStatusResponse {
+            id,
+            quote_id: Uuid::nil(),
+            status: "completed".to_string(),
+            expires_at,
+            payment_instructions: None,
+        }));
+    }
+
+    crate::services::ledger::credit(
+        &mut tx,
+        user_id,
+        asset,
+        receive_minor_i64,
+        &format!("buy order {id}"),
+    )
+    .await
+    .map_err(db_error)?;
+
+    tx.commit().await.map_err(db_error)?;
+
+    Ok(Json(OrderStatusResponse {
+        id,
+        quote_id: Uuid::nil(),
+        status: "completed".to_string(),
+        expires_at,
+        payment_instructions: None,
+    }))
 }
 
 /// Returns one of the caller's orders. Anyone else's order is not found, so
@@ -264,6 +423,7 @@ async fn get_order(
         r#"SELECT o.id AS id,
                   o.quote_id AS quote_id,
                   o.status AS status,
+                  o.partner_reference AS partner_reference,
                   to_char(q.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS expires_at
            FROM buy_orders o
            JOIN buy_quotes q ON q.id = o.quote_id
@@ -276,11 +436,22 @@ async fn get_order(
     .map_err(db_error)?
     .ok_or(ApiError::NotFound)?;
 
+    let status: String = row.try_get("status").map_err(db_error)?;
+    let partner_reference: Option<String> = row.try_get("partner_reference").map_err(db_error)?;
+    let payment_instructions = match (status.as_str(), partner_reference) {
+        ("awaiting_payment", Some(reference)) => state
+            .ramp_partner
+            .as_ref()
+            .and_then(|partner| partner.instructions_for(&reference)),
+        _ => None,
+    };
+
     Ok(Json(OrderStatusResponse {
         id: row.try_get("id").map_err(db_error)?,
         quote_id: row.try_get("quote_id").map_err(db_error)?,
-        status: row.try_get("status").map_err(db_error)?,
+        status,
         expires_at: row.try_get("expires_at").map_err(db_error)?,
+        payment_instructions,
     }))
 }
 
@@ -495,8 +666,58 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CREATED, "{order}");
         assert_eq!(order["quote_id"], quote_id);
-        assert_eq!(order["status"], "awaiting_partner");
+        assert_eq!(order["status"], "awaiting_payment");
         assert!(order["id"].as_str().is_some());
+        assert!(order["payment_instructions"].is_object(), "{order}");
         assert!(order["receipt"].is_object(), "{order}");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL"]
+    async fn a_confirmed_order_completes_and_credits_once() {
+        let (app, pool) = db_app().await;
+        let token = user(&pool).await;
+
+        let (status, quote) = post(
+            &app,
+            "/v1/buy/quotes",
+            Some(&token),
+            json!({ "naira_amount": "5,000", "asset": "USDC" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{quote}");
+        let quote_id = quote["id"].as_str().unwrap().to_owned();
+
+        let (status, order) = post(
+            &app,
+            "/v1/buy/orders",
+            Some(&token),
+            json!({ "quote_id": quote_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{order}");
+        let order_id = order["id"].as_str().unwrap().to_owned();
+
+        // The fake partner confirms payment immediately.
+        let (status, confirmed) = post(
+            &app,
+            &format!("/v1/buy/orders/{order_id}/confirm"),
+            Some(&token),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{confirmed}");
+        assert_eq!(confirmed["status"], "completed");
+
+        // A second confirmation must not credit again.
+        let (status, again) = post(
+            &app,
+            &format!("/v1/buy/orders/{order_id}/confirm"),
+            Some(&token),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{again}");
+        assert_eq!(again["status"], "completed");
     }
 }

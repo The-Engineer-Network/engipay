@@ -36,9 +36,22 @@ import {
   getNairaDepositStatus,
   startNairaWithdrawal,
   getNairaWithdrawalStatus,
+  getNairaAnchorTransactions,
   type InteractiveFlowResponse,
   type AnchorTransactionStatus,
+  type AnchorTransactionRecord,
 } from "@/lib/api-client"
+
+function isPendingAnchorStatus(status: string): boolean {
+  return !isSep24Terminal(status)
+}
+
+function statusBadgeVariant(status: string): "default" | "secondary" | "destructive" | "outline" {
+  if (status === "completed") return "default"
+  if (status === "error" || status === "failed" || status === "expired") return "destructive"
+  if (isSep24Terminal(status)) return "outline"
+  return "secondary"
+}
 
 export function NairaAnchorRamp({ defaultTab = "deposit" }: { defaultTab?: "deposit" | "withdraw" }) {
   const [activeTab, setActiveTab] = useState<"deposit" | "withdraw">(defaultTab)
@@ -60,6 +73,71 @@ export function NairaAnchorRamp({ defaultTab = "deposit" }: { defaultTab?: "depo
 
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [successMsg, setSuccessMsg] = useState<string | null>(null)
+
+  // Anchor transaction history
+  const [history, setHistory] = useState<AnchorTransactionRecord[]>([])
+  const [isLoadingHistory, setIsLoadingHistory] = useState(true)
+  const [historyError, setHistoryError] = useState<string | null>(null)
+
+  const loadHistory = async () => {
+    try {
+      const records = await getNairaAnchorTransactions()
+      setHistory(records)
+      setHistoryError(null)
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Failed to load anchor transactions"
+      setHistoryError(msg)
+    } finally {
+      setIsLoadingHistory(false)
+    }
+  }
+
+  useEffect(() => {
+    void loadHistory()
+  }, [])
+
+  // Refresh history while any transaction is pending
+  const hasPendingHistory = history.some((tx) => isPendingAnchorStatus(tx.status))
+  useEffect(() => {
+    if (!hasPendingHistory) return
+    const interval = setInterval(() => {
+      void loadHistory()
+    }, 5000)
+    return () => clearInterval(interval)
+  }, [hasPendingHistory])
+
+  // Refresh history when a local flow reaches a terminal state
+  useEffect(() => {
+    if (depositStatus && isSep24Terminal(depositStatus.status)) {
+      void loadHistory()
+    }
+  }, [depositStatus])
+
+  useEffect(() => {
+    if (withdrawStatus && isSep24Terminal(withdrawStatus.status)) {
+      void loadHistory()
+    }
+  }, [withdrawStatus])
+
+  const handleContinueTransaction = (tx: AnchorTransactionRecord) => {
+    if (tx.direction === "withdraw") {
+      setActiveTab("withdraw")
+      setWithdrawTx({
+        transaction_id: tx.transaction_id,
+        interactive_url: tx.interactive_url,
+      } as InteractiveFlowResponse)
+      setWithdrawStatus(null)
+    } else {
+      setActiveTab("deposit")
+      setDepositTx({
+        transaction_id: tx.transaction_id,
+        interactive_url: tx.interactive_url,
+      } as InteractiveFlowResponse)
+      setDepositStatus(null)
+    }
+    setErrorMsg(null)
+    setSuccessMsg(null)
+  }
 
   // Polling deposit status
   useEffect(() => {
@@ -399,6 +477,96 @@ export function NairaAnchorRamp({ defaultTab = "deposit" }: { defaultTab?: "depo
             <span>{successMsg}</span>
           </div>
         )}
+
+        {/* ANCHOR TRANSACTION HISTORY */}
+        <div className="mt-6 space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-semibold">Anchor Transaction History</h3>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => void loadHistory()}
+              disabled={isLoadingHistory}
+              className="flex items-center gap-1"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${isLoadingHistory ? "animate-spin" : ""}`} />
+              Refresh
+            </Button>
+          </div>
+
+          {historyError && (
+            <div className="flex items-center gap-2 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-destructive text-xs">
+              <AlertCircle className="h-4 w-4 shrink-0" />
+              <span>{historyError}</span>
+            </div>
+          )}
+
+          {isLoadingHistory && history.length === 0 ? (
+            <p className="text-xs text-muted-foreground">Loading anchor transactions...</p>
+          ) : history.length === 0 ? (
+            <p className="text-xs text-muted-foreground">
+              No anchor transactions yet. Start a deposit or withdrawal above.
+            </p>
+          ) : (
+            <ul className="space-y-2">
+              {history.map((tx) => {
+                const pending = isPendingAnchorStatus(tx.status)
+                return (
+                  <li
+                    key={tx.transaction_id}
+                    className="rounded-lg border border-border bg-card p-3 space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        {tx.direction === "withdraw" ? (
+                          <ArrowUpRight className="h-4 w-4 text-muted-foreground" />
+                        ) : (
+                          <ArrowDownLeft className="h-4 w-4 text-muted-foreground" />
+                        )}
+                        <span className="text-sm font-medium capitalize">
+                          {tx.direction === "withdraw" ? "Withdrawal" : "Deposit"}
+                        </span>
+                      </div>
+                      <Badge variant={statusBadgeVariant(tx.status)} className="capitalize">
+                        {tx.status.replace(/_/g, " ")}
+                      </Badge>
+                    </div>
+
+                    <div className="flex items-center justify-between text-xs text-muted-foreground">
+                      <span>
+                        {tx.amount} {tx.asset}
+                      </span>
+                      <span className="font-mono">{tx.transaction_id}</span>
+                    </div>
+
+                    {pending && tx.interactive_url && (
+                      <div className="flex items-center gap-3">
+                        <a
+                          href={tx.interactive_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 text-xs font-semibold text-primary hover:underline"
+                        >
+                          Continue flow
+                          <ExternalLink className="h-3.5 w-3.5" />
+                        </a>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="h-7 px-2 text-xs"
+                          onClick={() => handleContinueTransaction(tx)}
+                        >
+                          Track here
+                          <ChevronRight className="h-3.5 w-3.5" />
+                        </Button>
+                      </div>
+                    )}
+                  </li>
+                )
+              })}
+            </ul>
+          )}
+        </div>
       </CardContent>
     </Card>
   )

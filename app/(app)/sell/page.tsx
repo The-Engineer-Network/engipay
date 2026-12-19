@@ -11,7 +11,7 @@ export default function SellPage() {
         description="Convert crypto to Naira, paid directly into your Nigerian bank account via Stellar SEP-24 Anchor."
       />
 
-      <NairaAnchorRamp defaultTab="withdraw" />
+      <NairaAnchorRamp defaultTab="withdraw" showHistory />
     </div>
   )
 }

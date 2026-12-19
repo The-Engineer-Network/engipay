@@ -34,9 +34,9 @@ export function AppNav() {
                   aria-current={isActive ? "page" : undefined}
                   className={cn(
                     "flex items-center gap-2 whitespace-nowrap border-b-2 px-3 py-3.5 text-sm font-medium transition-colors",
-                    "hover:text-foreground focus-visible:outline-none",
+                    "hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
                     isActive
-                      ? "border-primary text-primary"
+                      ? "border-primary text-foreground"
                       : "border-transparent text-muted-foreground"
                   )}
                 >

@@ -173,7 +173,7 @@ export default function BuyPage() {
       </div>
 
       {method === "anchor" ? (
-        <NairaAnchorRamp defaultTab="deposit" />
+        <NairaAnchorRamp defaultTab="deposit" showHistory />
       ) : (
         <Card>
           <CardContent className="space-y-4 p-6">

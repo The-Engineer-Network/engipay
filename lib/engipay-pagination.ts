@@ -59,3 +59,56 @@ export function hasMoreAfterFirstPage(
 export function hasMoreAfterNextPage(page: TransactionPage): boolean {
   return page.next_cursor !== null
 }
+
+/** Column order used for the exported CSV. */
+export const TRANSACTION_CSV_COLUMNS = [
+  "id",
+  "created_at",
+  "type",
+  "direction",
+  "amount",
+  "asset",
+  "status",
+  "description",
+  "counterparty",
+  "reference",
+  "tx_hash",
+] as const
+
+export type TransactionCsvColumn = (typeof TRANSACTION_CSV_COLUMNS)[number]
+
+/**
+ * Escape a single CSV field per RFC 4180: wrap in double quotes when the value
+ * contains a comma, quote, CR or LF, and double any embedded quotes.
+ */
+export function escapeCsvField(value: unknown): string {
+  if (value === null || value === undefined) return ""
+  const str = String(value)
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`
+  }
+  return str
+}
+
+/** Serialize one transaction row in the canonical column order. */
+export function serializeTransactionRow(
+  tx: EngiPayTransaction,
+  columns: readonly TransactionCsvColumn[] = TRANSACTION_CSV_COLUMNS
+): string {
+  return columns
+    .map((column) => escapeCsvField(tx[column]))
+    .join(",")
+}
+
+/**
+ * Serialize the given (already filtered) transactions to CSV, including a
+ * header row. Uses CRLF line endings as recommended by RFC 4180.
+ */
+export function transactionsToCsv(
+  transactions: EngiPayTransaction[],
+  columns: readonly TransactionCsvColumn[] = TRANSACTION_CSV_COLUMNS
+): string {
+  const header = columns.map((column) => escapeCsvField(column)).join(",")
+  const rows = transactions.map((tx) => serializeTransactionRow(tx, columns))
+  return [header, ...rows].join("\r\n")
+}

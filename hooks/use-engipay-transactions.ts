@@ -18,6 +18,7 @@ interface UseEngiPayTransactionsResult {
   isLoadingMore: boolean
   error: string | null
   hasMore: boolean
+  cursor: string | null
   loadMore: () => void
   refetch: () => void
 }
@@ -95,7 +96,7 @@ export function useEngiPayTransactions(options?: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resetTick, filters?.kind, filters?.startDate, filters?.endDate])
 
-  /** Append the next page of results. */
+  /** Append the next page of results, keeping the active filters. */
   const loadMore = useCallback(() => {
     if (!cursor || isLoadingMore) return
 
@@ -106,7 +107,18 @@ export function useEngiPayTransactions(options?: {
     setIsLoadingMore(true)
 
     apiClient
-      .getTransactions({ limit, cursor, filters }, token)
+      .getTransactions(
+        {
+          limit,
+          cursor,
+          filters: {
+            kind: filters?.kind,
+            startDate: filters?.startDate,
+            endDate: filters?.endDate,
+          },
+        },
+        token,
+      )
       .then((page: TransactionPage) => {
         setTransactions((prev) => mergeTransactionItems(prev, page.items, maxItems))
         setCursor(page.next_cursor)
@@ -116,7 +128,24 @@ export function useEngiPayTransactions(options?: {
       .catch(() => {
         setIsLoadingMore(false)
       })
-  }, [cursor, isLoadingMore, limit, maxItems, filters])
+  }, [
+    cursor,
+    isLoadingMore,
+    limit,
+    maxItems,
+    filters?.kind,
+    filters?.startDate,
+    filters?.endDate,
+  ])
 
-  return { transactions, isLoading, isLoadingMore, error, hasMore, loadMore, refetch }
+  return {
+    transactions,
+    isLoading,
+    isLoadingMore,
+    error,
+    hasMore,
+    cursor,
+    loadMore,
+    refetch,
+  }
 }

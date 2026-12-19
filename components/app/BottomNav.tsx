@@ -28,7 +28,7 @@ export function BottomNav() {
         href={href}
         aria-current={active ? "page" : undefined}
         className={cn(
-          "flex flex-1 flex-col items-center gap-1 py-2 text-[11px] transition-colors",
+          "flex flex-1 flex-col items-center gap-1 py-2 text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
           active ? "text-primary" : "text-muted-foreground hover:text-foreground"
         )}
       >
@@ -50,9 +50,11 @@ export function BottomNav() {
         <Link
           href="/scan"
           aria-label="Scan to pay"
-          className="relative -mt-6 flex h-14 w-14 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground shadow-[0_10px_30px_-8px_hsl(var(--primary)/0.8)] transition-transform active:scale-95"
+          aria-current={pathname === "/scan" ? "page" : undefined}
+          className="relative -mt-6 flex h-14 w-14 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground shadow-[0_10px_30px_-8px_hsl(var(--primary)/0.8)] transition-transform active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
         >
           <QrCode className="h-6 w-6" aria-hidden="true" />
+          <span className="sr-only">Scan to pay</span>
         </Link>
 
         {RIGHT.map(({ href, label, icon }) => item(href, label, icon))}

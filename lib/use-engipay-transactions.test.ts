@@ -219,4 +219,85 @@ describe("useEngiPayTransactions", () => {
     assert.equal(view.current.hasMore, false)
     view.unmount()
   })
+
+  it("pages through 200 transactions to the oldest one while keeping filters", async () => {
+    const total = 200
+    const pageSize = 50
+    const all = Array.from({ length: total }, (_, index) =>
+      transaction(`tx-${index}`)
+    )
+
+    env = installHookEnv("session-token", (url) => {
+      const parsed = new URL(url)
+      const cursor = parsed.searchParams.get("cursor")
+      const start = cursor ? Number(cursor.replace("cursor-", "")) : 0
+      const items = all.slice(start, start + pageSize)
+      const next = start + pageSize
+      return jsonResponse({
+        items,
+        next_cursor: next < total ? `cursor-${next}` : null,
+      })
+    })
+
+    const view = renderHook(() =>
+      useEngiPayTransactions({
+        limit: pageSize,
+        filters: { type: "transfer", status: "completed" },
+      })
+    )
+    await waitFor(
+      () => !view.current.isLoading && view.current.transactions.length === pageSize
+    )
+
+    while (view.current.hasMore) {
+      view.current.loadMore()
+      await waitFor(() => !view.current.isLoadingMore)
+    }
+
+    assert.equal(view.current.transactions.length, total)
+    assert.equal(view.current.transactions[0].id, "tx-0")
+    assert.equal(view.current.transactions[total - 1].id, `tx-${total - 1}`)
+    assert.equal(env.calls.length, total / pageSize)
+    for (const call of env.calls) {
+      const parsed = new URL(call.url)
+      assert.equal(parsed.searchParams.get("type"), "transfer")
+      assert.equal(parsed.searchParams.get("status"), "completed")
+      assert.equal(parsed.searchParams.get("limit"), String(pageSize))
+    }
+    view.unmount()
+  })
+
+  it("exports the filtered list as CSV", async () => {
+    const items = [
+      { ...transaction("a"), amount: "10.50" },
+      { ...transaction("b"), amount: "2.00" },
+    ]
+    env = installHookEnv("session-token", () =>
+      jsonResponse({ items, next_cursor: null })
+    )
+
+    const view = renderHook(() =>
+      useEngiPayTransactions({ filters: { type: "transfer" } })
+    )
+    await waitFor(
+      () => !view.current.isLoading && view.current.transactions.length === 2
+    )
+
+    const csv = view.current.exportCsv()
+    const lines = csv.trim().split("\n")
+
+    assert.equal(lines.length, 3)
+    assert.match(lines[0], /id/)
+    assert.match(lines[0], /amount/)
+    assert.match(lines[1], /a/)
+    assert.match(lines[1], /10\.50/)
+    assert.match(lines[2], /b/)
+    assert.match(lines[2], /2\.00/)
+    assert.equal(env.calls.length, 1)
+    assert.equal(
+      env.calls[0].url,
+      "http://test.local/v1/transactions?type=transfer"
+    )
+    view.unmount()
+  })
 })

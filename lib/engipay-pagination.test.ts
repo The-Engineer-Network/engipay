@@ -5,6 +5,7 @@ import {
   hasMoreAfterFirstPage,
   hasMoreAfterNextPage,
   mergeTransactionItems,
+  transactionsToCsv,
   type EngiPayTransaction,
   type TransactionPage,
 } from "./engipay-pagination.ts"
@@ -98,5 +99,47 @@ describe("hasMoreAfterNextPage", () => {
   it("tracks the cursor returned with the next page", () => {
     assert.equal(hasMoreAfterNextPage(page(["b"], "cursor-3")), true)
     assert.equal(hasMoreAfterNextPage(page(["b"], null)), false)
+  })
+})
+
+describe("transactionsToCsv", () => {
+  it("emits the header row even for an empty list", () => {
+    const csv = transactionsToCsv([])
+
+    assert.equal(
+      csv,
+      "id,type,direction,amount,asset,created_at,status"
+    )
+  })
+
+  it("matches the filtered transaction list row for row", () => {
+    const filtered = [
+      transaction("a"),
+      { ...transaction("b"), type: "deposit", direction: "credit" },
+    ]
+
+    const lines = transactionsToCsv(filtered).split("\n")
+
+    assert.equal(lines.length, 3)
+    assert.equal(lines[1], "a,transfer,debit,1.00,USDC,2026-01-01T00:00:00Z,completed")
+    assert.equal(lines[2], "b,deposit,credit,1.00,USDC,2026-01-01T00:00:00Z,completed")
+  })
+
+  it("escapes commas, quotes and newlines in field values", () => {
+    const csv = transactionsToCsv([
+      {
+        ...transaction("a"),
+        amount: "1,000.00",
+        asset: 'US"DC',
+        status: "line1\nline2",
+      },
+    ])
+
+    const lines = csv.split("\n")
+
+    assert.equal(
+      lines[1],
+      'a,transfer,debit,"1,000.00","US""DC",2026-01-01T00:00:00Z,"line1\nline2"'
+    )
   })
 })
