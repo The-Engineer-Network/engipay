@@ -19,7 +19,9 @@ import { DISPLAY_ASSETS } from "@/lib/assets"
 import { decimalsForAsset, isPositiveAmount } from "@/lib/amountInput"
 import {
   executeConversion,
+  getConvertOrders,
   getConvertQuote,
+  type ConvertOrder,
   type ConvertQuote,
 } from "@/lib/api-client"
 import {
@@ -28,6 +30,16 @@ import {
   msUntilExpiry,
   scheduleQuote,
 } from "@/lib/convertQuote"
+import { ReceiptCard } from "@/components/payments/ReceiptCard"
+
+const PAGE_SIZE = 10
+
+function formatDate(value: string | undefined): string {
+  if (!value) return "—"
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return value
+  return date.toLocaleString()
+}
 
 export default function ConvertPage() {
   const [from, setFrom] = useState(DISPLAY_ASSETS[0]?.symbol ?? "ETH")
@@ -41,6 +53,16 @@ export default function ConvertPage() {
   const [converting, setConverting] = useState(false)
   const [convertError, setConvertError] = useState<string | null>(null)
   const [convertSuccess, setConvertSuccess] = useState<string | null>(null)
+
+  const [orders, setOrders] = useState<ConvertOrder[]>([])
+  const [ordersLoading, setOrdersLoading] = useState(true)
+  const [ordersError, setOrdersError] = useState<string | null>(null)
+  const [page, setPage] = useState(0)
+  const [hasNextPage, setHasNextPage] = useState(false)
+  const [ordersRefreshKey, setOrdersRefreshKey] = useState(0)
+  const [selectedOrder, setSelectedOrder] = useState<ConvertOrder | null>(null)
+  const [shareMessage, setShareMessage] = useState<string | null>(null)
+=======
 
   const amountValid = amount === "" || isPositiveAmount(amount)
   const sameAsset = from === to
@@ -62,6 +84,37 @@ export default function ConvertPage() {
     )
     return () => controller.cancel()
   }, [from, to, amount, amountValid, refreshKey])
+
+  useEffect(() => {
+    let cancelled = false
+    setOrdersLoading(true)
+    setOrdersError(null)
+    getConvertOrders({ limit: PAGE_SIZE, offset: page * PAGE_SIZE })
+      .then((result) => {
+        if (cancelled) return
+        const list = Array.isArray(result) ? result : (result?.orders ?? [])
+        setOrders(list)
+        setHasNextPage(
+          Array.isArray(result)
+            ? list.length === PAGE_SIZE
+            : Boolean(result?.hasMore ?? list.length === PAGE_SIZE),
+        )
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return
+        setOrders([])
+        setHasNextPage(false)
+        setOrdersError(
+          err instanceof Error ? err.message : "Could not load conversion history.",
+        )
+      })
+      .finally(() => {
+        if (!cancelled) setOrdersLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [page, ordersRefreshKey])
 
   useEffect(() => {
     if (!quote) return
@@ -109,6 +162,8 @@ export default function ConvertPage() {
       )
       setQuote(null)
       setRefreshKey((key) => key + 1)
+      setPage(0)
+      setOrdersRefreshKey((key) => key + 1)
     } catch (err: unknown) {
       setConvertError(err instanceof Error ? err.message : "Could not complete the conversion.")
     } finally {
@@ -254,6 +309,158 @@ export default function ConvertPage() {
           )}
         </CardContent>
       </Card>
+
+      <Card className="mt-6">
+        <CardContent className="space-y-4 p-6">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-base font-semibold">History</h2>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setOrdersRefreshKey((key) => key + 1)}
+              disabled={ordersLoading}
+            >
+              Refresh
+            </Button>
+          </div>
+
+          {ordersLoading && (
+            <p className="text-xs text-muted-foreground">Loading conversions…</p>
+          )}
+          {ordersError && (
+            <p className="text-xs text-destructive">{ordersError}</p>
+          )}
+
+          {!ordersLoading && !ordersError && orders.length === 0 && (
+            <p className="text-sm text-muted-foreground">
+              No conversions yet. Your past conversions will appear here.
+            </p>
+          )}
+
+          {!ordersLoading && orders.length > 0 && (
+            <ul className="divide-y divide-border">
+              {orders.map((order) => (
+                <li key={order.id}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedOrder(order)
+                      setShareMessage(null)
+                    }}
+                    className="flex w-full flex-col gap-1 py-3 text-left hover:bg-muted/50"
+                  >
+                    <span className="flex items-center justify-between gap-2 text-sm font-medium">
+                      <span>
+                        {order.amountIn} {order.from} → {order.amountOut} {order.to}
+                      </span>
+                      <span className="text-xs text-muted-foreground">{order.status}</span>
+                    </span>
+                    <span className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
+                      <span>Rate: {order.rate ?? "—"}</span>
+                      <span>Fee: {order.fee ?? "—"}</span>
+                      <span>{formatDate(order.createdAt)}</span>
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          <div className="flex items-center justify-between gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setPage((p) => Math.max(0, p - 1))}
+              disabled={page === 0 || ordersLoading}
+            >
+              Previous
+            </Button>
+            <span className="text-xs text-muted-foreground">Page {page + 1}</span>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setPage((p) => p + 1)}
+              disabled={!hasNextPage || ordersLoading}
+            >
+              Next
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+
+      {selectedOrder && (
+        <div
+          role="dialog"
+          aria-label="Conversion details"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+        >
+          <div className="w-full max-w-md space-y-4 rounded-lg bg-background p-6 shadow-lg">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-base font-semibold">Conversion details</h2>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => setSelectedOrder(null)}
+              >
+                Close
+              </Button>
+            </div>
+
+            <ReceiptCard
+              receipt={
+                selectedOrder.receipt ?? {
+                  id: selectedOrder.id,
+                  from: selectedOrder.from,
+                  to: selectedOrder.to,
+                  amountIn: selectedOrder.amountIn,
+                  amountOut: selectedOrder.amountOut,
+                  rate: selectedOrder.rate,
+                  fee: selectedOrder.fee,
+                  status: selectedOrder.status,
+                  createdAt: selectedOrder.createdAt,
+                }
+              }
+            />
+
+            <Button
+              type="button"
+              variant="outline"
+              className="w-full"
+              onClick={async () => {
+                const shareText = `Converted ${selectedOrder.amountIn} ${selectedOrder.from} to ${selectedOrder.amountOut} ${selectedOrder.to} (${selectedOrder.status})`
+                try {
+                  if (typeof navigator !== "undefined" && navigator.share) {
+                    await navigator.share({
+                      title: "Conversion receipt",
+                      text: shareText,
+                    })
+                    setShareMessage("Receipt shared.")
+                  } else if (
+                    typeof navigator !== "undefined" &&
+                    navigator.clipboard
+                  ) {
+                    await navigator.clipboard.writeText(shareText)
+                    setShareMessage("Receipt copied to clipboard.")
+                  } else {
+                    setShareMessage(shareText)
+                  }
+                } catch {
+                  setShareMessage("Could not share the receipt.")
+                }
+              }}
+            >
+              Share receipt
+            </Button>
+            {shareMessage && (
+              <p className="text-xs text-muted-foreground">{shareMessage}</p>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   )
 }

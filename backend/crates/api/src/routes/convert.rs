@@ -42,7 +42,7 @@ use crate::AppState;
 use crate::error::ApiError;
 use crate::routes::auth::AuthUser;
 use crate::services::frozen::ensure_not_frozen;
-use crate::services::price_source::{PriceError, apply_price};
+use crate::services::price_source::{PriceError, apply_price, build_price_source};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -172,8 +172,11 @@ async fn create_quote(
         ));
     }
 
-    let price = state
-        .price_source
+    // #848: use the configured price source (fake for tests/local dev, live
+    // aggregate in staging/production). Stale or disagreeing sources are
+    // refused with a clear client-facing error.
+    let price_source = build_price_source(&state.config);
+    let price = price_source
         .quote(req.from_asset, req.to_asset)
         .map_err(|e| match e {
             PriceError::SameAsset => {
@@ -182,6 +185,13 @@ async fn create_quote(
             PriceError::NoPair(f, t) => {
                 ApiError::BadRequest(format!("No conversion rate available for {f}/{t}."))
             }
+            PriceError::Stale => ApiError::Unavailable(
+                "Conversion prices are stale. Please try again shortly.".to_string(),
+            ),
+            PriceError::Disagreement { .. } => ApiError::Unavailable(
+                "Conversion prices from our sources disagree. Please try again shortly."
+                    .to_string(),
+            ),
             _ => ApiError::Unavailable("A reliable conversion price is not available.".to_string()),
         })?;
 
@@ -324,6 +334,63 @@ async fn execute_conversion(
         }
     }
 
+    // ── #849: per-asset treasury inventory check ──────────────────────────────
+    // Lock the target asset's treasury inventory row inside this same
+    // transaction so two concurrent conversions cannot both pass the floor
+    // check and overspend inventory.
+    let inventory = sqlx::query(
+        "SELECT available::text AS available, floor::text AS floor \
+         FROM treasury_inventory \
+         WHERE asset = $1 \
+         FOR UPDATE",
+    )
+    .bind(asset_out.symbol())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db_error)?;
+
+    if let Some(row) = inventory {
+        let available: i128 = parse_amount(row.try_get("available").map_err(db_error)?)?;
+        let floor: i128 = parse_amount(row.try_get("floor").map_err(db_error)?)?;
+
+        // Net amount converted out of this asset in the rolling window.
+        let window_net: i128 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(amount_out), 0)::text \
+             FROM conversions \
+             WHERE asset_out = $1 \
+               AND status IN ('processing', 'completed') \
+               AND created_at > now() - $2::interval",
+        )
+        .bind(asset_out.symbol())
+        .bind(state.config.inventory_rolling_window_sql.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_error)
+        .and_then(|s: String| parse_amount(s))?;
+
+        let projected = available - window_net - amount_out;
+        if projected < floor {
+            tx.rollback().await.map_err(db_error)?;
+            return Err(ApiError::Conflict(format!(
+                "Conversion refused: treasury {} inventory would fall below the floor.",
+                asset_out
+            )));
+        }
+
+        // Alert when inventory approaches the floor (within the configured
+        // warning band).
+        let warn_band = state.config.inventory_warn_band_minor;
+        if projected < floor + warn_band {
+            tracing::warn!(
+                asset = %asset_out,
+                projected = %projected,
+                floor = %floor,
+                conversion_id = %req.quote_id,
+                "treasury inventory approaching floor"
+            );
+        }
+    }
+
     // ── 2. Mark as processing ─────────────────────────────────────────────────
     sqlx::query("UPDATE conversions SET status = 'processing' WHERE id = $1")
         .bind(req.quote_id)
@@ -388,6 +455,32 @@ async fn execute_conversion(
                     req.quote_id
                 )));
             }
+
+            // ── #850: on-chain DEX swap for Base USDC/ETH ─────────────────────
+            // Behind a flag; only for the Base USDC/ETH pair. A slippage breach
+            // is recorded and alerted, never retried indefinitely.
+            if state.config.dex_swap_enabled
+                && is_base_usdc_eth_pair(asset_in, asset_out)
+            {
+                if let Err(e) = execute_dex_swap(
+                    db,
+                    &state,
+                    req.quote_id,
+                    asset_in,
+                    asset_out,
+                    amount_in,
+                    amount_out,
+                )
+                .await
+                {
+                    tracing::error!(
+                        error = %e,
+                        conversion_id = %req.quote_id,
+                        "DEX swap failed after ledger completion"
+                    );
+                }
+            }
+
             Ok((
                 StatusCode::CREATED,
                 Json(ExecuteResponse {
@@ -579,6 +672,73 @@ async fn settle_conversion_atomic(
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+/// True when the pair is Base USDC/ETH in either direction (#850).
+fn is_base_usdc_eth_pair(asset_in: Asset, asset_out: Asset) -> bool {
+    matches!(
+        (asset_in, asset_out),
+        (Asset::Usdc, Asset::Eth) | (Asset::Eth, Asset::Usdc)
+    )
+}
+
+/// Requests an aggregator quote and executes the matching trade from the
+/// treasury wallet, enforcing max slippage. Records the trade and any
+/// difference against the user quote. On slippage breach the trade is recorded
+/// as breached and an alert is emitted; it is not retried.
+async fn execute_dex_swap(
+    db: &PgPool,
+    state: &AppState,
+    conversion_id: Uuid,
+    asset_in: Asset,
+    asset_out: Asset,
+    amount_in: i128,
+    amount_out: i128,
+) -> Result<(), ApiError> {
+    let swap = engipay_chain::evm::swap::quote_and_execute(
+        &state.config.dex_aggregator_url,
+        &state.config.treasury_wallet_key,
+        asset_in,
+        asset_out,
+        amount_in,
+        state.config.dex_max_slippage_bps,
+    )
+    .await
+    .map_err(|e| ApiError::Internal(anyhow::anyhow!("dex swap error: {e}")))?;
+
+    let difference = swap.amount_out - amount_out;
+    let breached = swap.slippage_bps > state.config.dex_max_slippage_bps;
+
+    sqlx::query(
+        "INSERT INTO dex_swaps \
+             (conversion_id, tx_hash, asset_in, asset_out, amount_in, amount_out, \
+              quoted_amount_out, difference, slippage_bps, status) \
+         VALUES ($1, $2, $3, $4, $5::numeric, $6::numeric, $7::numeric, $8::numeric, $9, $10)",
+    )
+    .bind(conversion_id)
+    .bind(&swap.tx_hash)
+    .bind(asset_in.symbol())
+    .bind(asset_out.symbol())
+    .bind(amount_in.to_string())
+    .bind(swap.amount_out.to_string())
+    .bind(amount_out.to_string())
+    .bind(difference.to_string())
+    .bind(swap.slippage_bps)
+    .bind(if breached { "slippage_breach" } else { "executed" })
+    .execute(db)
+    .await
+    .map_err(db_error)?;
+
+    if breached {
+        tracing::error!(
+            conversion_id = %conversion_id,
+            slippage_bps = swap.slippage_bps,
+            max_slippage_bps = state.config.dex_max_slippage_bps,
+            "DEX swap slippage breach recorded"
+        );
+    }
+
+    Ok(())
+}
 
 fn parse_asset(symbol: String) -> Result<Asset, ApiError> {
     symbol

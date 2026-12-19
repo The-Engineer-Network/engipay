@@ -10,10 +10,12 @@ pub mod client;
 pub mod confirmations;
 pub mod erc20;
 pub mod eth;
+pub mod swap;
 pub mod watcher;
 
 pub use client::BaseClient;
 pub use erc20::BaseNetwork;
+pub use swap::{SwapClient, SwapError, SwapQuote, SwapRecord, SwapSlippageBreach};
 
 /// `chain_cursors.chain` value under which the Base watcher stores its cursor.
 pub const BASE_CHAIN_KEY: &str = "base";

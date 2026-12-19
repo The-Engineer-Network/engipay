@@ -364,6 +364,47 @@ export async function removeBankAccount(id: string): Promise<void> {
 /* … truncated 1406 chars — edit only what you need near the top … */
 
 
+// ── Convert orders (#851) ─────────────────────────────────────────────────────
+
+export interface ConvertOrder {
+  id: string
+  from_asset: string
+  to_asset: string
+  from_amount: string
+  to_amount: string
+  rate: string
+  fee: string
+  status: string
+  created_at: string
+  /** Signed receipt payload, when available. */
+  receipt?: string | null
+}
+
+export interface ConvertOrdersResponse {
+  orders: ConvertOrder[]
+  next_cursor?: string | null
+}
+
+/** GET /v1/convert/orders — paginated conversion history with an optional cursor. */
+export async function listConvertOrders(
+  cursor?: string | null
+): Promise<ConvertOrdersResponse> {
+  const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""
+  const result = await apiRequest<ConvertOrdersResponse>(
+    `/v1/convert/orders${query}`
+  )
+  return result ?? { orders: [], next_cursor: null }
+}
+
+/** GET /v1/convert/orders/:id — a single conversion order with its receipt. */
+export async function getConvertOrder(id: string): Promise<ConvertOrder> {
+  const result = await apiRequest<ConvertOrder>(
+    `/v1/convert/orders/${encodeURIComponent(id)}`
+  )
+  if (!result) throw new Error("API did not return a conversion order.")
+  return result
+}
+
 // ── Payment Requests (#690, #620, #730) ───────────────────────────────────────
 
 /** GET /v1/payment-requests/:id — public, no auth required. */

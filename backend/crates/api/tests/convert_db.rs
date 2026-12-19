@@ -10,6 +10,9 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use engipay_api::auth::jwt::create_token;
 use engipay_api::middleware::rate_limit::RateLimiter;
+use engipay_api::services::price_source::{
+    FakePriceSource, PriceSource, PriceSourceError, PriceSourceKind, PriceSourceRouter,
+};
 use engipay_api::{AppState, config::Config, router};
 use engipay_core::{Asset, Money, UserId};
 use engipay_ledger::postgres::PostgresLedgerStore;
@@ -395,4 +398,210 @@ async fn another_users_quote_is_not_found() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+// ── #848: Live price sources ─────────────────────────────────────────────────
+
+/// A price source that always reports a stale timestamp.
+struct StalePriceSource;
+
+#[async_trait::async_trait]
+impl PriceSource for StalePriceSource {
+    fn name(&self) -> &'static str {
+        "stale"
+    }
+
+    async fn rate(&self, from: Asset, to: Asset) -> Result<f64, PriceSourceError> {
+        let _ = (from, to);
+        Err(PriceSourceError::Stale { age_secs: 3600 })
+    }
+}
+
+/// A price source that reports a rate far away from the others.
+struct DisagreeingPriceSource {
+    rate: f64,
+}
+
+#[async_trait::async_trait]
+impl PriceSource for DisagreeingPriceSource {
+    fn name(&self) -> &'static str {
+        "disagreeing"
+    }
+
+    async fn rate(&self, from: Asset, to: Asset) -> Result<f64, PriceSourceError> {
+        let _ = (from, to);
+        Ok(self.rate)
+    }
+}
+
+fn app_with_price_source(
+    pool: sqlx::PgPool,
+    config: Config,
+    source: PriceSourceRouter,
+) -> axum::Router {
+    let state = AppState::with_fakes(Some(pool), config.clone(), RateLimiter::new())
+        .with_price_source(source);
+    router(state, &config)
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn quote_is_refused_when_price_source_is_stale() {
+    let (_, pool) = setup().await;
+    let (_, token) = user(&pool).await;
+    let config = Config::for_tests();
+    let source = PriceSourceRouter::new(PriceSourceKind::Live, vec![Box::new(StalePriceSource)]);
+    let app = app_with_price_source(pool.clone(), config, source);
+
+    let (status, body) = quote(&app, &token, "USDC", "XLM", "10000000").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(
+        body["error"].as_str().unwrap_or_default().contains("stale"),
+        "expected a clear stale-price error, got {body}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn quote_is_refused_when_price_sources_disagree() {
+    let (_, pool) = setup().await;
+    let (_, token) = user(&pool).await;
+    let config = Config::for_tests();
+    let source = PriceSourceRouter::new(
+        PriceSourceKind::Live,
+        vec![
+            Box::new(FakePriceSource),
+            Box::new(DisagreeingPriceSource { rate: 1_000_000.0 }),
+        ],
+    );
+    let app = app_with_price_source(pool.clone(), config, source);
+
+    let (status, body) = quote(&app, &token, "USDC", "XLM", "10000000").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(
+        body["error"].as_str().unwrap_or_default().contains("disagree"),
+        "expected a clear disagreement error, got {body}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn fake_price_source_remains_selectable_for_tests() {
+    let (_, pool) = setup().await;
+    let (_, token) = user(&pool).await;
+    let config = Config::for_tests();
+    let source = PriceSourceRouter::new(PriceSourceKind::Fake, vec![Box::new(FakePriceSource)]);
+    let app = app_with_price_source(pool.clone(), config, source);
+
+    let (status, body) = quote(&app, &token, "USDC", "XLM", "10000000").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["amount_out"].as_str().unwrap(), "99950000");
+}
+
+// ── #849: Per-asset inventory limits ─────────────────────────────────────────
+
+async fn set_treasury_inventory(pool: &sqlx::PgPool, asset: Asset, minor: i128) {
+    sqlx::query(
+        "INSERT INTO treasury_inventory (asset, available) VALUES ($1, $2)
+         ON CONFLICT (asset) DO UPDATE SET available = EXCLUDED.available",
+    )
+    .bind(asset.as_str())
+    .bind(minor)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn quote_is_refused_when_it_breaches_inventory_floor() {
+    let (_, pool) = setup().await;
+    let (_, token) = user(&pool).await;
+    let mut config = Config::for_tests();
+    config.treasury_floor_bps = 5_000; // floor at 50% of inventory
+    let app = router(
+        AppState::with_fakes(Some(pool.clone()), config.clone(), RateLimiter::new()),
+        &config,
+    );
+
+    // Treasury holds 100 XLM-minor; floor is 50. A quote for 100 USDC-minor
+    // would credit 1000 XLM-minor, far below the floor.
+    set_treasury_inventory(&pool, Asset::Xlm, 100).await;
+
+    let (status, body) = quote(&app, &token, "USDC", "XLM", "10000000").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"].as_str().unwrap_or_default().contains("inventory"),
+        "expected a clear inventory error, got {body}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn concurrent_conversions_cannot_overspend_inventory() {
+    let (_, pool) = setup().await;
+    let (user_a, token_a) = user(&pool).await;
+    let (user_b, token_b) = user(&pool).await;
+    fund_user(&pool, user_a, Asset::Usdc, 50_000_000).await;
+    fund_user(&pool, user_b, Asset::Usdc, 50_000_000).await;
+
+    let mut config = Config::for_tests();
+    config.treasury_floor_bps = 0;
+    let app = router(
+        AppState::with_fakes(Some(pool.clone()), config.clone(), RateLimiter::new()),
+        &config,
+    );
+
+    // Treasury holds exactly enough XLM for one 10 USDC -> XLM conversion
+    // (10_000_000 USDC-minor @ 10/1 = 100_000_000 XLM-minor).
+    set_treasury_inventory(&pool, Asset::Xlm, 100_000_000).await;
+
+    let (_, qa) = quote(&app, &token_a, "USDC", "XLM", "10000000").await;
+    let (_, qb) = quote(&app, &token_b, "USDC", "XLM", "10000000").await;
+    let qa_id = qa["id"].as_str().unwrap().to_string();
+    let qb_id = qb["id"].as_str().unwrap().to_string();
+
+    let app_a = app.clone();
+    let app_b = app.clone();
+    let ta = token_a.clone();
+    let tb = token_b.clone();
+    let (ra, rb) = tokio::join!(
+        tokio::spawn(async move {
+            send(
+                &app_a,
+                "POST",
+                "/v1/convert/execute",
+                &ta,
+                Some(json!({ "quote_id": qa_id })),
+            )
+            .await
+        }),
+        tokio::spawn(async move {
+            send(
+                &app_b,
+                "POST",
+                "/v1/convert/execute",
+                &tb,
+                Some(json!({ "quote_id": qb_id })),
+            )
+            .await
+        }),
+    );
+    let (status_a, body_a) = ra.unwrap();
+    let (status_b, body_b) = rb.unwrap();
+
+    let successes = [status_a, status_b]
+        .iter()
+        .filter(|s| **s == StatusCode::CREATED)
+        .count();
+    assert_eq!(
+        successes, 1,
+        "exactly one conversion may succeed: a={status_a} {body_a}, b={status_b} {body_b}"
+    );
+    let refused = if status_a == StatusCode::CREATED {
+        (status_b, body_b)
+    } else {
+        (status_a, body_a)
+    };
+    assert_eq!(refused.0, StatusCode::CONFLICT, "{}", refused.1);
 }

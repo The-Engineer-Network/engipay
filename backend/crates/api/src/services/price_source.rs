@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use engipay_core::Asset;
+use serde::Deserialize;
 
 /// A quoted price for converting `from` to `to`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -345,6 +346,211 @@ impl PriceSource for FakePriceSource {
     }
 }
 
+// ── Live implementations ──────────────────────────────────────────────────────
+
+/// Shared HTTP client configuration for live price providers.
+fn live_http_client() -> Result<reqwest::blocking::Client, PriceError> {
+    reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .connect_timeout(Duration::from_secs(3))
+        .build()
+        .map_err(|_| PriceError::CacheUnavailable)
+}
+
+/// Convert a whole-unit USD price for `asset` into a minor-unit rate relative to
+/// USDC (which is treated as 1 USD). Returns `(numerator, denominator)` such that
+/// `numerator / denominator` is `to`-minor per `from`-minor.
+fn usd_rate_to_minor_rate(
+    from: Asset,
+    to: Asset,
+    from_usd: f64,
+    to_usd: f64,
+) -> Result<(i128, i128), PriceError> {
+    if !from_usd.is_finite() || !to_usd.is_finite() || from_usd <= 0.0 || to_usd <= 0.0 {
+        return Err(PriceError::NoPair(
+            from.symbol().to_owned(),
+            to.symbol().to_owned(),
+        ));
+    }
+    // whole-unit rate: 1 from = (from_usd / to_usd) to
+    // per-minor rate = whole_rate * 10^(to_decimals - from_decimals)
+    let from_dec = i32::try_from(from.decimals()).map_err(|_| PriceError::ArithmeticOverflow)?;
+    let to_dec = i32::try_from(to.decimals()).map_err(|_| PriceError::ArithmeticOverflow)?;
+    let diff = to_dec - from_dec;
+    let scale = 10_f64.powi(diff);
+    let rate = (from_usd / to_usd) * scale;
+    if !rate.is_finite() || rate <= 0.0 {
+        return Err(PriceError::ArithmeticOverflow);
+    }
+    // Represent the rate as a fixed-point fraction with 1e9 denominator to keep
+    // precision without a floating-point step in the conversion math.
+    const DENOMINATOR: i128 = 1_000_000_000;
+    let numerator = (rate * DENOMINATOR as f64).round();
+    if !numerator.is_finite() || numerator <= 0.0 || numerator > i128::MAX as f64 {
+        return Err(PriceError::ArithmeticOverflow);
+    }
+    Ok((numerator as i128, DENOMINATOR))
+}
+
+/// Live price source backed by the CoinGecko simple-price endpoint.
+pub struct CoinGeckoPriceSource {
+    client: reqwest::blocking::Client,
+    base_url: String,
+    fee_bps: u32,
+    ttl_seconds: u32,
+}
+
+impl CoinGeckoPriceSource {
+    pub fn new(base_url: impl Into<String>, fee_bps: u32, ttl_seconds: u32) -> Result<Self, PriceError> {
+        Ok(Self {
+            client: live_http_client()?,
+            base_url: base_url.into(),
+            fee_bps,
+            ttl_seconds,
+        })
+    }
+
+    fn coingecko_id(asset: Asset) -> Option<&'static str> {
+        match asset {
+            Asset::Usdc => Some("usd-coin"),
+            Asset::Xlm => Some("stellar"),
+            Asset::Eth => Some("ethereum"),
+            Asset::Btc => Some("bitcoin"),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CoinGeckoPriceEntry {
+    usd: f64,
+}
+
+impl PriceSource for CoinGeckoPriceSource {
+    fn quote(&self, from: Asset, to: Asset) -> Result<ConversionPrice, PriceError> {
+        if from == to {
+            return Err(PriceError::SameAsset);
+        }
+        let from_id = Self::coingecko_id(from)
+            .ok_or_else(|| PriceError::NoPair(from.symbol().to_owned(), to.symbol().to_owned()))?;
+        let to_id = Self::coingecko_id(to)
+            .ok_or_else(|| PriceError::NoPair(from.symbol().to_owned(), to.symbol().to_owned()))?;
+        let url = format!(
+            "{}/simple/price?ids={},{}&vs_currencies=usd",
+            self.base_url.trim_end_matches('/'),
+            from_id,
+            to_id
+        );
+        let response: HashMap<String, CoinGeckoPriceEntry> = self
+            .client
+            .get(&url)
+            .send()
+            .and_then(|resp| resp.error_for_status())
+            .and_then(|resp| resp.json())
+            .map_err(|_| PriceError::NoPair(from.symbol().to_owned(), to.symbol().to_owned()))?;
+        let from_usd = response
+            .get(from_id)
+            .map(|entry| entry.usd)
+            .ok_or_else(|| PriceError::NoPair(from.symbol().to_owned(), to.symbol().to_owned()))?;
+        let to_usd = response
+            .get(to_id)
+            .map(|entry| entry.usd)
+            .ok_or_else(|| PriceError::NoPair(from.symbol().to_owned(), to.symbol().to_owned()))?;
+        let (rate_numerator, rate_denominator) = usd_rate_to_minor_rate(from, to, from_usd, to_usd)?;
+        Ok(ConversionPrice {
+            rate_numerator,
+            rate_denominator,
+            fee_bps: self.fee_bps,
+            ttl_seconds: self.ttl_seconds,
+            source_ids: vec!["coingecko".to_owned()],
+            observed_at_unix: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|value| i64::try_from(value.as_secs()).ok())
+                .unwrap_or_default(),
+        })
+    }
+}
+
+/// Live price source backed by the Binance spot ticker endpoint.
+pub struct BinancePriceSource {
+    client: reqwest::blocking::Client,
+    base_url: String,
+    fee_bps: u32,
+    ttl_seconds: u32,
+}
+
+impl BinancePriceSource {
+    pub fn new(base_url: impl Into<String>, fee_bps: u32, ttl_seconds: u32) -> Result<Self, PriceError> {
+        Ok(Self {
+            client: live_http_client()?,
+            base_url: base_url.into(),
+            fee_bps,
+            ttl_seconds,
+        })
+    }
+
+    fn binance_symbol(asset: Asset) -> Option<&'static str> {
+        match asset {
+            Asset::Usdc => Some("USDC"),
+            Asset::Xlm => Some("XLM"),
+            Asset::Eth => Some("ETH"),
+            Asset::Btc => Some("BTC"),
+        }
+    }
+
+    fn usd_price(&self, asset: Asset) -> Result<f64, PriceError> {
+        if asset == Asset::Usdc {
+            return Ok(1.0);
+        }
+        let symbol = Self::binance_symbol(asset)
+            .ok_or_else(|| PriceError::NoPair(asset.symbol().to_owned(), "USDC".to_owned()))?;
+        let url = format!(
+            "{}/api/v3/ticker/price?symbol={}USDT",
+            self.base_url.trim_end_matches('/'),
+            symbol
+        );
+        let response: BinanceTicker = self
+            .client
+            .get(&url)
+            .send()
+            .and_then(|resp| resp.error_for_status())
+            .and_then(|resp| resp.json())
+            .map_err(|_| PriceError::NoPair(asset.symbol().to_owned(), "USDC".to_owned()))?;
+        response
+            .price
+            .parse::<f64>()
+            .map_err(|_| PriceError::NoPair(asset.symbol().to_owned(), "USDC".to_owned()))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct BinanceTicker {
+    price: String,
+}
+
+impl PriceSource for BinancePriceSource {
+    fn quote(&self, from: Asset, to: Asset) -> Result<ConversionPrice, PriceError> {
+        if from == to {
+            return Err(PriceError::SameAsset);
+        }
+        let from_usd = self.usd_price(from)?;
+        let to_usd = self.usd_price(to)?;
+        let (rate_numerator, rate_denominator) = usd_rate_to_minor_rate(from, to, from_usd, to_usd)?;
+        Ok(ConversionPrice {
+            rate_numerator,
+            rate_denominator,
+            fee_bps: self.fee_bps,
+            ttl_seconds: self.ttl_seconds,
+            source_ids: vec!["binance".to_owned()],
+            observed_at_unix: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|value| i64::try_from(value.as_secs()).ok())
+                .unwrap_or_default(),
+        })
+    }
+}
+
 // ── Pricing math ─────────────────────────────────────────────────────────────
 
 /// Compute the amount out and the fee given an amount in and a price.
@@ -593,6 +799,42 @@ mod tests {
         let src = FakePriceSource;
         let p = src.quote(Asset::Usdc, Asset::Xlm).unwrap();
         assert_eq!(p.ttl_seconds, 30);
+    }
+
+    #[test]
+    fn median_of_three_sources_is_used() {
+        let prices = aggregate(vec![source("one", 100), source("two", 102), source("three", 104)])
+            .quote(Asset::Usdc, Asset::Xlm)
+            .unwrap();
+        assert_eq!(prices.rate_numerator, 102);
+        assert_eq!(prices.rate_denominator, 1);
+        assert_eq!(prices.source_ids, vec!["one", "two", "three"]);
+    }
+
+    #[test]
+    fn stale_source_is_excluded_when_others_are_fresh() {
+        let stale_at = unix_now() - 120;
+        let stale: Arc<dyn PriceSource> = Arc::new(TestSource {
+            id: "stale",
+            result: Ok(observed_price(100, stale_at)),
+        });
+        let result = aggregate(vec![stale, source("one", 100), source("two", 102)])
+            .quote(Asset::Usdc, Asset::Xlm)
+            .unwrap();
+        assert_eq!(result.source_ids, vec!["one", "two"]);
+    }
+
+    #[test]
+    fn single_fresh_source_is_insufficient() {
+        let stale_at = unix_now() - 120;
+        let stale: Arc<dyn PriceSource> = Arc::new(TestSource {
+            id: "stale",
+            result: Ok(observed_price(100, stale_at)),
+        });
+        assert_eq!(
+            aggregate(vec![stale, source("one", 100)]).quote(Asset::Usdc, Asset::Xlm),
+            Err(PriceError::InsufficientSources)
+        );
     }
 
     #[test]

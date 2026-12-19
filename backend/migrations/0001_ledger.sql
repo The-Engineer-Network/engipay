@@ -152,3 +152,54 @@ CREATE CONSTRAINT TRIGGER ledger_postings_balanced
     AFTER INSERT ON ledger_postings
     DEFERRABLE INITIALLY DEFERRED
     FOR EACH ROW EXECUTE FUNCTION ledger_check_transaction();
+
+-- Per-asset treasury inventory for conversions (#849).
+--
+-- Conversions credit the target asset from treasury at once, so treasury must
+-- hold enough of each asset before a quote is accepted. One row per asset is
+-- the lock target: the convert route takes SELECT ... FOR UPDATE on it inside
+-- the execution transaction, so two conversions cannot both pass the floor
+-- check and overspend inventory.
+CREATE TABLE treasury_inventory (
+    asset           TEXT PRIMARY KEY CHECK (asset IN ('ETH', 'USDC', 'BTC')),
+    -- Current treasury balance of this asset, in whole smallest units.
+    balance         NUMERIC(78, 0) NOT NULL DEFAULT 0 CHECK (balance >= 0),
+    -- Inventory may not be pushed below this floor by a conversion.
+    floor           NUMERIC(78, 0) NOT NULL DEFAULT 0 CHECK (floor >= 0),
+    -- Alert when inventory gets within this margin of the floor.
+    alert_threshold NUMERIC(78, 0) NOT NULL DEFAULT 0 CHECK (alert_threshold >= 0),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (balance >= floor)
+);
+
+INSERT INTO treasury_inventory (asset) VALUES ('ETH'), ('USDC'), ('BTC');
+
+-- Net amount converted per asset in a rolling window (#849).
+--
+-- Each conversion records the asset credited to the user (the treasury
+-- outflow) so the rolling-window net can be summed without scanning the
+-- ledger. Rows are append-only like the rest of the ledger.
+CREATE TABLE conversion_flows (
+    id              BIGSERIAL PRIMARY KEY,
+    transaction_id  UUID NOT NULL REFERENCES ledger_transactions (id),
+    -- Asset credited to the user, i.e. drawn from treasury inventory.
+    asset           TEXT NOT NULL CHECK (asset IN ('ETH', 'USDC', 'BTC')),
+    -- Asset debited from the user.
+    source_asset    TEXT NOT NULL CHECK (source_asset IN ('ETH', 'USDC', 'BTC')),
+    amount          NUMERIC(78, 0) NOT NULL CHECK (amount > 0),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (asset <> source_asset)
+);
+
+CREATE INDEX conversion_flows_by_asset_created ON conversion_flows (asset, created_at DESC);
+
+CREATE TRIGGER conversion_flows_append_only
+    BEFORE UPDATE OR DELETE ON conversion_flows
+    FOR EACH ROW EXECUTE FUNCTION ledger_append_only();
+
+-- Net amount converted out of treasury per asset over a rolling window.
+CREATE VIEW conversion_net_rolling AS
+SELECT asset, SUM(amount) AS net_amount, COUNT(*) AS conversion_count
+FROM conversion_flows
+WHERE created_at >= now() - INTERVAL '24 hours'
+GROUP BY asset;

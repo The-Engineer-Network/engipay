@@ -54,7 +54,55 @@ pub struct Config {
     /// routes such as settling holds (`INTERNAL_API_TOKEN`). When unset those
     /// routes reject every request.
     pub internal_api_token: Option<String>,
+    /// Which price source conversion quotes use (`PRICE_SOURCE`): `fake` or
+    /// `live`. Defaults to `fake` for local development and tests; production
+    /// mode requires `live`.
+    pub price_source: PriceSourceMode,
+    /// Maximum age of a price quote before it is considered stale
+    /// (`PRICE_MAX_AGE_SECS`). Default: 60 seconds.
+    pub price_max_age_secs: u64,
+    /// Maximum relative disagreement between live sources, in basis points,
+    /// before a quote is refused (`PRICE_MAX_DISAGREEMENT_BPS`). Default: 200
+    /// (2%).
+    pub price_max_disagreement_bps: u32,
+    /// Enables on-chain Base swaps through a DEX aggregator
+    /// (`BASE_SWAP_ENABLED`). Off by default.
+    pub base_swap_enabled: bool,
+    /// Base DEX aggregator API base URL (`BASE_AGGREGATOR_URL`).
+    pub base_aggregator_url: Option<String>,
+    /// Base DEX aggregator API key (`BASE_AGGREGATOR_API_KEY`).
+    pub base_aggregator_api_key: Option<String>,
+    /// Maximum slippage tolerated for a swap, in basis points
+    /// (`BASE_SWAP_MAX_SLIPPAGE_BPS`). Default: 50 (0.5%).
+    pub base_swap_max_slippage_bps: u32,
+    /// Base network the swap module targets (`BASE_NETWORK`): `sepolia` or
+    /// `mainnet`. Defaults to `sepolia`.
+    pub base_network: BaseNetwork,
 }
+
+/// Selects the price source used for conversion quotes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PriceSourceMode {
+    /// Deterministic fake prices, for tests and local development.
+    Fake,
+    /// Live prices aggregated from external sources.
+    Live,
+}
+
+/// Base network targeted by the on-chain swap module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaseNetwork {
+    Sepolia,
+    Mainnet,
+}
+
+/// Default maximum price age: 60 seconds.
+pub const DEFAULT_PRICE_MAX_AGE_SECS: u64 = 60;
+/// Default maximum relative disagreement between sources: 200 bps (2%).
+pub const DEFAULT_PRICE_MAX_DISAGREEMENT_BPS: u32 = 200;
+/// Default maximum swap slippage: 50 bps (0.5%).
+pub const DEFAULT_BASE_SWAP_MAX_SLIPPAGE_BPS: u32 = 50;
+=======
 
 /// Default withdrawal review threshold: 100 USDC, in minor units.
 pub const DEFAULT_REVIEW_THRESHOLD_MINOR: i128 = 100 * 10_000_000;
@@ -125,6 +173,117 @@ impl Config {
             }
             _ => DEFAULT_REVIEW_THRESHOLD_MINOR,
         };
+
+        let production_mode = env::var("ENGIPAY_ENV")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("production"));
+
+        let price_source = match env::var("PRICE_SOURCE") {
+            Ok(value) if !value.trim().is_empty() => match value.trim().to_ascii_lowercase().as_str() {
+                "fake" => PriceSourceMode::Fake,
+                "live" => PriceSourceMode::Live,
+                other => {
+                    return Err(ConfigError {
+                        name: "PRICE_SOURCE",
+                        reason: format!("expected `fake` or `live`, got {other:?}"),
+                    })
+                }
+            },
+            _ if production_mode => PriceSourceMode::Live,
+            _ => PriceSourceMode::Fake,
+        };
+        if production_mode && price_source == PriceSourceMode::Fake {
+            return Err(ConfigError {
+                name: "PRICE_SOURCE",
+                reason: "must be `live` in production mode".to_owned(),
+            });
+        }
+
+        let price_max_age_secs = match env::var("PRICE_MAX_AGE_SECS") {
+            Ok(value) if !value.trim().is_empty() => {
+                let secs: u64 = value.trim().parse().map_err(|_| ConfigError {
+                    name: "PRICE_MAX_AGE_SECS",
+                    reason: format!("expected a whole number of seconds, got {value:?}"),
+                })?;
+                if secs == 0 {
+                    return Err(ConfigError {
+                        name: "PRICE_MAX_AGE_SECS",
+                        reason: "must be greater than zero".to_owned(),
+                    });
+                }
+                secs
+            }
+            _ => DEFAULT_PRICE_MAX_AGE_SECS,
+        };
+
+        let price_max_disagreement_bps = match env::var("PRICE_MAX_DISAGREEMENT_BPS") {
+            Ok(value) if !value.trim().is_empty() => {
+                let bps: u32 = value.trim().parse().map_err(|_| ConfigError {
+                    name: "PRICE_MAX_DISAGREEMENT_BPS",
+                    reason: format!("expected basis points (0-10000), got {value:?}"),
+                })?;
+                if bps > 10_000 {
+                    return Err(ConfigError {
+                        name: "PRICE_MAX_DISAGREEMENT_BPS",
+                        reason: format!("must be at most 10000, got {value:?}"),
+                    });
+                }
+                bps
+            }
+            _ => DEFAULT_PRICE_MAX_DISAGREEMENT_BPS,
+        };
+
+        let base_swap_enabled = env::var("BASE_SWAP_ENABLED")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+
+        let base_aggregator_url = env::var("BASE_AGGREGATOR_URL")
+            .ok()
+            .filter(|url| !url.trim().is_empty())
+            .map(|url| url.trim().to_owned());
+
+        let base_aggregator_api_key = env::var("BASE_AGGREGATOR_API_KEY")
+            .ok()
+            .filter(|key| !key.trim().is_empty())
+            .map(|key| key.trim().to_owned());
+
+        let base_swap_max_slippage_bps = match env::var("BASE_SWAP_MAX_SLIPPAGE_BPS") {
+            Ok(value) if !value.trim().is_empty() => {
+                let bps: u32 = value.trim().parse().map_err(|_| ConfigError {
+                    name: "BASE_SWAP_MAX_SLIPPAGE_BPS",
+                    reason: format!("expected basis points (0-10000), got {value:?}"),
+                })?;
+                if bps > 10_000 {
+                    return Err(ConfigError {
+                        name: "BASE_SWAP_MAX_SLIPPAGE_BPS",
+                        reason: format!("must be at most 10000, got {value:?}"),
+                    });
+                }
+                bps
+            }
+            _ => DEFAULT_BASE_SWAP_MAX_SLIPPAGE_BPS,
+        };
+
+        let base_network = match env::var("BASE_NETWORK") {
+            Ok(value) if !value.trim().is_empty() => {
+                match value.trim().to_ascii_lowercase().as_str() {
+                    "sepolia" | "base-sepolia" => BaseNetwork::Sepolia,
+                    "mainnet" | "base" => BaseNetwork::Mainnet,
+                    other => {
+                        return Err(ConfigError {
+                            name: "BASE_NETWORK",
+                            reason: format!("expected `sepolia` or `mainnet`, got {other:?}"),
+                        })
+                    }
+                }
+            }
+            _ => BaseNetwork::Sepolia,
+        };
+
+        if base_swap_enabled && base_aggregator_url.is_none() {
+            return Err(ConfigError {
+                name: "BASE_AGGREGATOR_URL",
+                reason: "must be set when BASE_SWAP_ENABLED is enabled".to_owned(),
+            });
+        }
 
         let receipt_signing_key_id = match env::var("RECEIPT_SIGNING_KEY_ID") {
             Ok(value) if !value.trim().is_empty() => value.trim().to_owned(),
@@ -205,12 +364,19 @@ impl Config {
             stellar_anchor_home_domain: env::var("STELLAR_ANCHOR_HOME_DOMAIN")
                 .unwrap_or_else(|_| "testanchor.stellar.org".to_owned()),
             withdrawal_review_threshold_minor,
-            production_mode: env::var("ENGIPAY_ENV")
-                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("production")),
+            production_mode,
             internal_api_token: env::var("INTERNAL_API_TOKEN")
                 .ok()
                 .filter(|token| !token.trim().is_empty())
                 .map(|token| token.trim().to_owned()),
+            price_source,
+            price_max_age_secs,
+            price_max_disagreement_bps,
+            base_swap_enabled,
+            base_aggregator_url,
+            base_aggregator_api_key,
+            base_swap_max_slippage_bps,
+            base_network,
         })
     }
 
@@ -244,6 +410,14 @@ impl Config {
             withdrawal_review_threshold_minor: DEFAULT_REVIEW_THRESHOLD_MINOR,
             production_mode: false,
             internal_api_token: Some("test-internal-token-do-not-use-in-production".to_owned()),
+            price_source: PriceSourceMode::Fake,
+            price_max_age_secs: DEFAULT_PRICE_MAX_AGE_SECS,
+            price_max_disagreement_bps: DEFAULT_PRICE_MAX_DISAGREEMENT_BPS,
+            base_swap_enabled: false,
+            base_aggregator_url: None,
+            base_aggregator_api_key: None,
+            base_swap_max_slippage_bps: DEFAULT_BASE_SWAP_MAX_SLIPPAGE_BPS,
+            base_network: BaseNetwork::Sepolia,
         }
     }
 }
