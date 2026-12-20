@@ -2,7 +2,6 @@
 
 import { useEffect, useState } from "react"
 import { AccountCard } from "@/components/app/AccountCard"
-import { AddBankAccountForm } from "@/components/app/AddBankAccountForm"
 import { PageHeader } from "@/components/app/PageHeader"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
@@ -232,12 +231,12 @@ export default function SettingsPage() {
                   className="flex items-center justify-between gap-4 rounded-md border p-3"
                 >
                   <div className="min-w-0 space-y-1">
-                    <p className="truncate text-sm font-medium">{account.bankName}</p>
+                    <p className="truncate text-sm font-medium">{account.bank_code}</p>
                     <p className="font-mono text-sm text-muted-foreground">
-                      {account.maskedAccountNumber}
+                      ****{account.account_number_last4}
                     </p>
                     <p className="truncate text-sm text-muted-foreground">
-                      {account.accountName}
+                      {account.account_name}
                     </p>
                   </div>
                   {pendingRemovalId === account.id ? (

@@ -24,7 +24,7 @@ import { stellarNetwork } from "@/lib/stellar"
 import { STELLAR_AMOUNT, buildPaymentUri, shortenAddress } from "@/lib/payment-uri"
 import { NetworkTabs, networkPanelId, networkTabId } from "@/components/app/NetworkTabs"
 import { cn } from "@/lib/utils"
-import { ApiError, getDepositAddresses, type DepositAddress } from "@/lib/api-client"
+import { ApiError, getDepositAddress, type DepositAddress } from "@/lib/api-client"
 
 const NATIVE = "native"
 
@@ -69,7 +69,7 @@ export default function ReceivePage() {
     setIsLoadingDeposit(true)
     setDepositError(null)
 
-    getDepositAddresses(network)
+    getDepositAddress(network)
       .then((data) => {
         if (!cancelled) {
           setDepositAddress(data)
@@ -242,11 +242,14 @@ export default function ReceivePage() {
             options={networkOptions}
             value={network}
             onChange={(value) => setNetwork(value as Network)}
-            tabId={networkTabId}
-            panelId={networkPanelId}
+            idPrefix="receive"
           />
 
-          <div id={networkPanelId} role="tabpanel" aria-labelledby={networkTabId}>
+          <div
+            id={networkPanelId("receive", network)}
+            role="tabpanel"
+            aria-labelledby={networkTabId("receive", network)}
+          >
             {destination === "engipay" && isLoadingDeposit && (
               <div className="flex items-center justify-center gap-2 py-8 text-sm text-muted-foreground">
                 <Loader2 className="h-4 w-4 animate-spin" />

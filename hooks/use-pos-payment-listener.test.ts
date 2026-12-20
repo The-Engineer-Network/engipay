@@ -58,9 +58,10 @@ function isBroadcastPaymentMatch(
   const recipientMatch =
     invoiceRecipient.toLowerCase() === broadcastMsg.recipient.toLowerCase()
 
-  const requestIdMatch =
+  const requestIdMatch = Boolean(
     invoiceApiRequestId &&
     invoiceApiRequestId === broadcastMsg.requestId
+  )
 
   return recipientMatch || requestIdMatch
 }

@@ -92,19 +92,10 @@ export default function ConvertPage() {
     setConvertError(null)
     setConvertSuccess(null)
     try {
-      const idempotencyKey =
-        typeof crypto !== "undefined" && "randomUUID" in crypto
-          ? crypto.randomUUID()
-          : `${Date.now()}-${Math.random().toString(36).slice(2)}`
-      const result = await executeConversion({
-        from,
-        to,
-        amount,
-        idempotencyKey,
-      })
+      const result = await executeConversion({ quote_id: quote.id })
       setConvertSuccess(
-        result?.amountOut
-          ? `Converted ${amount} ${from} to ${result.amountOut} ${to}.`
+        result?.amount_out
+          ? `Converted ${amount} ${from} to ${result.amount_out} ${to}.`
           : `Converted ${amount} ${from} to ${to}.`,
       )
       setQuote(null)
@@ -172,7 +163,7 @@ export default function ConvertPage() {
             <div className="flex gap-2">
               <Input
                 id="convert-receive"
-                value={quote?.amountOut ?? ""}
+                value={quote?.amount_out ?? ""}
                 readOnly
                 aria-readonly="true"
                 placeholder="0.00"
@@ -207,12 +198,12 @@ export default function ConvertPage() {
             </div>
             <div className="flex justify-between gap-4 border-t border-border pt-2 font-medium">
               <dt>You receive</dt>
-              <dd>{quote?.amountOut ?? "—"}</dd>
+              <dd>{quote?.amount_out ?? "—"}</dd>
             </div>
             <div className="flex justify-between gap-4">
               <dt className="text-muted-foreground">Expires</dt>
               <dd className="text-muted-foreground">
-                {quote ? (quoteExpired ? "Expired" : quote.expiresAt) : "—"}
+                {quote ? (quoteExpired ? "Expired" : quote.expires_at) : "—"}
               </dd>
             </div>
           </dl>
