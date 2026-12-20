@@ -64,7 +64,7 @@ describe("getConvertQuote without a session", () => {
 describe("executeConversion without a session", () => {
   it("throws 401 ApiRequestError when no session token is stored", async () => {
     await assert.rejects(
-      () => executeConversion({ from_asset: "USDC", to_asset: "EURC", amount: "10" }),
+      () => executeConversion({ quote_id: "quote-123" }),
       (err: unknown) => {
         assert.ok(err instanceof ApiRequestError, `expected ApiRequestError, got ${String(err)}`)
         assert.equal(err.status, 401)

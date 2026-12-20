@@ -116,3 +116,56 @@ export async function apiRequest<T>(path: string, init: RequestInit = {}): Promi
 export async function apiPublicRequest<T>(path: string, init: RequestInit = {}): Promise<T | undefined> {
   return send<T>(path, init, null)
 }
+
+// ── KYC & session (#684, #934) ────────────────────────────────────────────────
+
+/** The KYC states the Account card can render. */
+export type KycStatusValue = "unverified" | "pending" | "verified" | "rejected"
+
+/** The signed-in user's KYC state, as GET /v1/kyc/session reports it. */
+export interface KycStatus {
+  status: KycStatusValue
+  tier: number
+}
+
+/** Maps the API's `outcome` string onto the status the UI renders. */
+function kycStatusFromOutcome(outcome: string): KycStatusValue {
+  if (outcome === "verified") return "verified"
+  if (outcome === "pending") return "pending"
+  if (outcome === "failed") return "rejected"
+  return "unverified"
+}
+
+/**
+ * GET /v1/kyc/session — the latest identity-verification session.
+ * The API answers 404 until a session exists, which means "unverified".
+ */
+export async function getKycStatus(): Promise<KycStatus> {
+  try {
+    const session = await apiRequest<{ outcome: string; tier: number }>("/v1/kyc/session")
+    if (!session) return { status: "unverified", tier: 0 }
+    return { status: kycStatusFromOutcome(session.outcome), tier: session.tier }
+  } catch (error) {
+    if (error instanceof ApiRequestError && error.status === 404) {
+      return { status: "unverified", tier: 0 }
+    }
+    throw error
+  }
+}
+
+/**
+ * POST /v1/kyc/session — start identity verification.
+ * Returns the hosted verification URL the browser should navigate to.
+ */
+export async function startKycSession(): Promise<{ url: string }> {
+  const session = await apiRequest<{ redirect_url: string }>("/v1/kyc/session", {
+    method: "POST",
+  })
+  if (!session) throw new Error("API did not start a verification session.")
+  return { url: session.redirect_url }
+}
+
+/** POST /v1/auth/logout — revoke the current session. */
+export async function logout(): Promise<void> {
+  await apiRequest<void>("/v1/auth/logout", { method: "POST" })
+}
