@@ -158,7 +158,7 @@ export default function WithdrawPage() {
           <div>Status: {result.status}</div>
         </div>
         <Link
-          href={`/activity?withdrawal=${encodeURIComponent(result.id)}`}
+          href={`/withdrawals/${encodeURIComponent(result.id)}`}
           className="inline-block text-sm font-medium underline"
         >
           View withdrawal status
