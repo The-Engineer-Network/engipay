@@ -42,7 +42,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Fault injection points for testing crash recovery in the withdrawal pipeline.
-/// 
+///
 /// Each variant corresponds to a step in the withdrawal status machine.
 /// After crashing at a point, the withdrawal should remain in its last
 /// stable status and the ledger balance should be preserved.
@@ -109,7 +109,6 @@ impl FaultInjection {
         crashed
     }
 }
-
 
 use engipay_core::{Asset, Chain, Money};
 use sqlx::PgPool;
@@ -187,6 +186,7 @@ pub struct WithdrawalWorker {
     pool: PgPool,
     senders: HashMap<Chain, Arc<dyn WithdrawalSender>>,
     batch_size: i64,
+    fault_injection: FaultInjection,
 }
 
 impl WithdrawalWorker {
@@ -195,6 +195,7 @@ impl WithdrawalWorker {
             pool,
             senders: HashMap::new(),
             batch_size: DEFAULT_BATCH_SIZE,
+            fault_injection: FaultInjection::new(),
         }
     }
 
@@ -250,7 +251,7 @@ impl WithdrawalWorker {
         for row in claim_batch(&self.pool, &chains, self.batch_size).await? {
             let id = row.id;
             // Fault injection point: before decoding
-            if FaultInjection::maybe_crash() {
+            if self.fault_injection.maybe_crash() {
                 // Simulate crash after claim but before decode
                 // Withdrawal stays in broadcasting status
                 error!(id = %id, "fault injection crash after claim");
@@ -267,7 +268,9 @@ impl WithdrawalWorker {
                 DispatchOutcome::Ambiguous { .. } => &mut report.ambiguous,
             };
             *counter = counter.saturating_add(1);
-            if let Err(error) = record_outcome(&self.pool, id, &outcome).await {
+            if let Err(error) =
+                record_outcome(&self.pool, id, &outcome, &self.fault_injection).await
+            {
                 // The row stays in `broadcasting`, which is the safe place for
                 // it: nothing will sign it again without a human looking.
                 error!(%id, %error, ?outcome, "could not record withdrawal outcome");
@@ -284,11 +287,13 @@ impl WithdrawalWorker {
             };
         };
         // Fault injection point: before sending to sender
-        if FaultInjection::maybe_crash() {
+        if self.fault_injection.maybe_crash() {
             // Simulate crash before sending
             error!(id = %withdrawal.id, "fault injection crash before dispatch");
             // Withdrawal stays in broadcasting, will be retried next poll
-            return DispatchOutcome::Retry { reason: "fault injection crash".to_owned() };
+            return DispatchOutcome::Retry {
+                reason: "fault injection crash".to_owned(),
+            };
         }
         let outcome = sender.send(withdrawal).await;
         match &outcome {
@@ -486,9 +491,10 @@ pub async fn record_outcome(
     pool: &PgPool,
     id: Uuid,
     outcome: &DispatchOutcome,
+    fault_injection: &FaultInjection,
 ) -> Result<(), sqlx::Error> {
     // Fault injection point: after recording outcome but before status update
-    if FaultInjection::maybe_crash() {
+    if fault_injection.maybe_crash() {
         // Simulate crash after recording but the withdrawal status
         // may be in an inconsistent state; re-read to verify
         error!(id = %id, "fault injection crash after record_outcome");
@@ -1111,7 +1117,10 @@ mod tests {
 
         // After crash, withdrawal should still be in broadcasting
         let (status, _) = status(pool, id).await;
-        assert_eq!(status, "broadcasting", "withdrawal should stay in broadcasting after crash before decode");
+        assert_eq!(
+            status, "broadcasting",
+            "withdrawal should stay in broadcasting after crash before decode"
+        );
         sqlx::query("DELETE FROM withdrawals")
             .execute(pool)
             .await
@@ -1131,7 +1140,10 @@ mod tests {
 
         // After crash, withdrawal should still be in broadcasting
         let (status, _) = status(pool, id).await;
-        assert_eq!(status, "broadcasting", "withdrawal should stay in broadcasting after crash before dispatch");
+        assert_eq!(
+            status, "broadcasting",
+            "withdrawal should stay in broadcasting after crash before dispatch"
+        );
         sqlx::query("DELETE FROM withdrawals")
             .execute(pool)
             .await
@@ -1152,7 +1164,10 @@ mod tests {
         // Simulate crash after outcome recorded - check status
         let (status, tx_hash) = status(pool, id).await;
         // With accepted outcome, status should be broadcast_accepted
-        assert_eq!(status, "broadcast_accepted", "withdrawal should be broadcast_accepted after normal flow");
+        assert_eq!(
+            status, "broadcast_accepted",
+            "withdrawal should be broadcast_accepted after normal flow"
+        );
         sqlx::query("DELETE FROM withdrawals")
             .execute(pool)
             .await
@@ -1224,12 +1239,12 @@ mod tests {
         assert_eq!(report.dispatched(), 1);
 
         // Check ledger balance after crash recovery
-        let balance = ledger
-            .get_balance(user)
-            .await
-            .unwrap_or(0);
+        let balance = ledger.get_balance(user).await.unwrap_or(0);
         // The hold should still be there since we crashed before completing
-        assert_eq!(balance, 1_000, "ledger balance should be preserved after crash");
+        assert_eq!(
+            balance, 1_000,
+            "ledger balance should be preserved after crash"
+        );
         sqlx::query("DELETE FROM withdrawals")
             .execute(pool)
             .await
