@@ -359,9 +359,87 @@ export async function removeBankAccount(id: string): Promise<void> {
   })
 }
 
-// ── Convert (#676) ───────────────────────────────
+// ── Convert (#676, #801) ──────────────────────────────────────────────────────
 
-/* … truncated 1406 chars — edit only what you need near the top … */
+/** Request body for POST /v1/convert/quote (`routes/convert.rs`). */
+export interface ConvertQuoteRequest {
+  from_asset: string
+  to_asset: string
+  /** Amount of `from_asset` in its smallest unit, as a decimal integer string. */
+  amount: string
+}
+
+/** Priced conversion quote returned by POST /v1/convert/quote (`routes/convert.rs`). */
+export interface ConvertQuote {
+  id: string
+  from_asset: string
+  to_asset: string
+  /** Amount in (source), smallest unit, decimal string. */
+  amount_in: string
+  /** Amount out (target), smallest unit, decimal string. */
+  amount_out: string
+  /** Fee deducted from `amount_in`, in source-asset smallest units. */
+  fee: string
+  /** Rate as "numerator/denominator" (to_minor per from_minor). */
+  rate: string
+  /** Price source identifiers used to calculate this quote. */
+  price_sources: string[]
+  /** RFC 3339 instant after which this quote can no longer be executed. */
+  expires_at: string
+}
+
+/** Request body for POST /v1/convert/execute (`routes/convert.rs`). */
+export interface ExecuteConversionRequest {
+  quote_id: string
+}
+
+/** Result returned by POST /v1/convert/execute (`routes/convert.rs`). */
+export interface ExecuteConversionResponse {
+  conversion_id: string
+  status: string
+  /** Amount credited to the user in `to_asset` smallest units, decimal string. */
+  amount_out: string
+  to_asset: string
+}
+
+/**
+ * Derives a deterministic Idempotency-Key header from the quote id so
+ * double clicks or retries cannot convert the same quote twice.
+ */
+export function convertIdempotencyKey(quoteId: string): string {
+  return `convert:${quoteId}`
+}
+
+/** POST /v1/convert/quote — fetch a live conversion quote. */
+export async function getConvertQuote(
+  req: ConvertQuoteRequest
+): Promise<ConvertQuote> {
+  const result = await apiRequest<ConvertQuote>("/v1/convert/quote", {
+    method: "POST",
+    body: JSON.stringify(req),
+  })
+  if (!result) throw new Error("API did not return a conversion quote.")
+  return result
+}
+
+/** POST /v1/convert/execute — execute a quoted conversion atomically. */
+export async function executeConversion(
+  req: ExecuteConversionRequest
+): Promise<ExecuteConversionResponse> {
+  const quoteId = req.quote_id.trim()
+  if (!quoteId) {
+    throw new ApiRequestError(400, "bad_request", "A quote id is required.")
+  }
+  const result = await apiRequest<ExecuteConversionResponse>("/v1/convert/execute", {
+    method: "POST",
+    headers: {
+      "Idempotency-Key": convertIdempotencyKey(quoteId),
+    },
+    body: JSON.stringify({ quote_id: quoteId }),
+  })
+  if (!result) throw new Error("API did not return a conversion.")
+  return result
+}
 
 
 // ── Payment Requests (#690, #620, #730) ───────────────────────────────────────
