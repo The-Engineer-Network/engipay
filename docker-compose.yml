@@ -1,0 +1,123 @@
+# One-command local stack: web, API, chain service (testnet) and Postgres.
+#
+#   docker compose up
+#
+# Then open http://localhost:3000. Stop with Ctrl+C (or `docker compose down`
+# if you started it detached).
+#
+# Every port binds to 127.0.0.1 only, so nothing is reachable from your
+# network. The defaults below (POSTGRES_PASSWORD, JWT_SECRET,
+# CHAIN_INTERNAL_TOKEN) exist so a fresh clone needs no configuration; they
+# are development-only values. Override them with environment variables for
+# anything that is not a throwaway local stack, and never commit a .env file.
+#
+# This is a separate compose project (`engipay-full`) from
+# backend/docker-compose.yml (`engipay`), so the two never reuse each other's
+# containers or Postgres volume. They do publish the same host ports, so stop
+# the backend-only stack first: `cd backend && docker compose down`.
+
+name: engipay-full
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-engipay}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-dev-only-not-a-secret}
+      POSTGRES_DB: ${POSTGRES_DB:-engipay}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-engipay} -d ${POSTGRES_DB:-engipay}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build:
+      context: ./backend
+      args:
+        BIN: engipay-api
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-engipay}:${POSTGRES_PASSWORD:-local-dev-only-not-a-secret}@postgres:5432/${POSTGRES_DB:-engipay}
+      # Signs session JWTs (required by the API). Development-only default.
+      JWT_SECRET: ${JWT_SECRET:-local-dev-only-not-a-secret}
+      # The browser origin of the web service.
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000}
+      BIND_ADDR: 0.0.0.0:8080
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # The image ships no HTTP client, so the probe speaks HTTP through bash's
+    # /dev/tcp. /ready answers 200 only when the database answers, which is
+    # what "up" should mean for this service.
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /ready HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q ' 200 ' <&3"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  # Chain service: the only process that holds signing keys, kept separate
+  # from the API so compromising the API does not give access to keys. Runs in
+  # watch mode with its internal HTTP API on the compose network. Without
+  # STELLAR_CUSTODY_ACCOUNT it watches no deposits but still serves the
+  # internal API the API service calls.
+  chain:
+    build:
+      context: ./backend
+      args:
+        BIN: engipay-chain
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-engipay}:${POSTGRES_PASSWORD:-local-dev-only-not-a-secret}@postgres:5432/${POSTGRES_DB:-engipay}
+      # Testnet configuration: Stellar testnet and Base Sepolia.
+      STELLAR_NETWORK: testnet
+      BASE_NETWORK: sepolia
+      # Non-loopback bind: the internal API refuses to start without a token
+      # (see DEVELOPMENT.md). Development-only default.
+      CHAIN_INTERNAL_ADDR: 0.0.0.0:8081
+      CHAIN_INTERNAL_TOKEN: ${CHAIN_INTERNAL_TOKEN:-local-dev-only-not-a-secret}
+      # Leave empty to watch nothing; set a testnet G... address to watch
+      # Stellar testnet deposits into it.
+      STELLAR_CUSTODY_ACCOUNT: ${STELLAR_CUSTODY_ACCOUNT:-}
+    ports:
+      - "127.0.0.1:8081:8081"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8081 && printf 'GET /ready HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q ' 200 ' <&3"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+      args:
+        # What the browser uses to reach the API: its published port on the
+        # host (lib/api.ts, inlined into the bundle at build time).
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8080}
+        # Server-side /api rewrite target: the api service on this network.
+        # Not an environment variable: inside the compose network it is fixed.
+        ENGIPAY_BACKEND_URL: http://api:8080
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+
+volumes:
+  postgres-data:

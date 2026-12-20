@@ -274,3 +274,45 @@ jobs:
         run: cargo test --workspace --locked -- --include-ignored
         env:
           DATABASE_URL: postgres://engipay:ci-only-not-a-secret@localhost:5432/engipay
+
+  docker:
+    name: Docker images
+    runs-on: ubuntu-latest
+    needs: scan-config
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      # The root compose file must interpolate with no environment set, the
+      # way a fresh clone runs it.
+      - name: Validate compose file
+        run: docker compose config --quiet
+
+      - uses: docker/setup-buildx-action@v3
+
+      # Both images the root docker-compose.yml builds: the web app, and the
+      # backend image (the API and chain service share one Dockerfile,
+      # selected with --build-arg BIN=...; building it once proves it builds).
+      # Layer cache is exported to the GitHub Actions cache so later runs only
+      # rebuild what changed.
+      - name: Build web image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.web
+          push: false
+          tags: engipay-web:ci
+          cache-from: type=gha,scope=web
+          cache-to: type=gha,mode=max,scope=web
+
+      - name: Build backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: backend
+          push: false
+          build-args: BIN=engipay-api
+          tags: engipay-api:ci
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,mode=max,scope=api

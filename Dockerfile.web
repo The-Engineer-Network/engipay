@@ -1,0 +1,65 @@
+# Production image for the Next.js web app.
+#
+# Build and run it with the root compose file (see DEVELOPMENT.md):
+#
+#   docker compose up
+#
+# Or build it directly from the repository root:
+#
+#   docker build -f Dockerfile.web -t engipay-web .
+
+# Same major version as CI (see .github/workflows/ci.yml), so the image runs
+# what CI tests. Bump deliberately.
+ARG NODE_VERSION=22
+
+# ── Stage 1: dependencies ─────────────────────────────────────────────────────
+# Install scripts never run, the same rule CI uses (see DEVELOPMENT.md): code
+# that runs on `npm ci` cannot execute during an image build.
+FROM node:${NODE_VERSION}-bookworm-slim AS deps
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm \
+    npm ci --ignore-scripts --no-fund
+
+# ── Stage 2: build ────────────────────────────────────────────────────────────
+FROM node:${NODE_VERSION}-bookworm-slim AS build
+WORKDIR /app
+COPY --from=deps /app/node_modules ./node_modules
+COPY . .
+
+# NEXT_PUBLIC_* values are inlined into the browser bundle at build time. The
+# browser calls the API through the port the compose file publishes on the host.
+ARG NEXT_PUBLIC_API_URL=http://localhost:8080
+# The /api rewrite in next.config.mjs runs server-side, where the compose
+# network resolves the API service as `api`.
+ARG ENGIPAY_BACKEND_URL=http://api:8080
+ENV NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL} \
+    ENGIPAY_BACKEND_URL=${ENGIPAY_BACKEND_URL} \
+    NEXT_TELEMETRY_DISABLED=1
+
+RUN npm run build
+
+# ── Stage 3: runtime ──────────────────────────────────────────────────────────
+FROM node:${NODE_VERSION}-bookworm-slim AS runner
+WORKDIR /app
+ENV NODE_ENV=production \
+    NEXT_TELEMETRY_DISABLED=1
+
+# Production dependencies only; TypeScript, Playwright and the rest of
+# devDependencies are never shipped.
+COPY package.json package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm \
+    npm ci --omit=dev --ignore-scripts --no-fund
+
+# What `next start` needs: the built bundle, static assets, and the config
+# (next.config.mjs imports lib/security-headers.mjs). Owned by the runtime
+# user so the server can write its cache directories.
+COPY --from=build --chown=node:node /app/.next ./.next
+COPY --from=build --chown=node:node /app/public ./public
+COPY --from=build --chown=node:node /app/next.config.mjs ./next.config.mjs
+COPY --from=build --chown=node:node /app/lib ./lib
+
+# Never run as root.
+USER node
+EXPOSE 3000
+CMD ["node", "node_modules/next/dist/bin/next", "start", "-H", "0.0.0.0", "-p", "3000"]

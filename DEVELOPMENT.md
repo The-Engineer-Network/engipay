@@ -15,6 +15,59 @@ Welcome to EngiPay development! This guide covers the local development workflow
 
 ---
 
+## 🚀 Quick Start: Full Stack with Docker
+
+One command starts everything a contributor needs — the web app, the API, the
+chain service (testnet config) and Postgres — with a health check on every
+service:
+
+```bash
+git clone https://github.com/The-Engineer-Network/engipay.git
+cd engipay
+docker compose up
+```
+
+Open http://localhost:3000. The first run builds both images (the Rust
+release build dominates the time); later runs reuse the build cache. After
+changing code, rebuild with `docker compose up --build`. Stop with `Ctrl+C`,
+or `docker compose down` if you started it detached.
+
+| Service | Address |
+| --- | --- |
+| Web app | http://localhost:3000 |
+| API | http://127.0.0.1:8080 — `/healthz`, `/live`, `/ready` |
+| Chain service (internal, testnet) | http://127.0.0.1:8081 — `/live`, `/ready`, `/metrics` |
+| Postgres | 127.0.0.1:5432 |
+
+Every port binds to `127.0.0.1` only, so nothing is reachable from your
+network. The chain service runs with `STELLAR_NETWORK=testnet` and
+`BASE_NETWORK=sepolia`; without `STELLAR_CUSTODY_ACCOUNT` it serves its
+internal API but watches no deposits. To watch testnet deposits into a
+custody account:
+
+```bash
+STELLAR_CUSTODY_ACCOUNT=G... docker compose up
+```
+
+`POSTGRES_PASSWORD`, `JWT_SECRET` and `CHAIN_INTERNAL_TOKEN` default to
+development-only values so a fresh clone needs no configuration. Override
+them with environment variables for anything that is not a throwaway local
+stack, and never commit a `.env` file.
+
+The root `docker-compose.yml` is its own compose project (`engipay-full`),
+separate from `backend/docker-compose.yml` (`engipay`), so the two never
+reuse each other's containers or database volume. They do publish the same
+host ports, so stop the backend-only stack first:
+
+```bash
+cd backend && docker compose down
+```
+
+CI builds both images (web and backend) on every pull request; see the
+`docker` job in `.github/workflows/ci.yml`.
+
+---
+
 ## 🔍 Running CI Checks Locally
 
 Before opening a pull request, run the exact test suite executed by CI:

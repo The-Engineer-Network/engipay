@@ -1,0 +1,36 @@
+# Build context for Dockerfile.web (the repository root).
+# backend/ has its own .dockerignore for the API and chain images.
+
+# Version control and CI configuration are not part of the image.
+.git
+.github
+
+# Local state must never end up in an image: dependencies and build output
+# are installed inside the image, and an env file would leak a secret into a
+# layer that anyone with the image can read.
+node_modules
+.next
+.next-verify
+out
+build
+.env*
+.vercel
+*.tsbuildinfo
+next-env.d.ts
+
+# Test tooling and its output.
+test-results
+playwright-report
+blob-report
+
+# Editor and agent settings.
+.vscode
+.claude
+.kiro
+
+# The web image does not build the Rust workspace.
+backend
+
+# Documentation is not part of the runtime image.
+docs
+*.md
