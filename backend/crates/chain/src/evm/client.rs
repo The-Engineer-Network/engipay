@@ -18,7 +18,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use engipay_core::Chain;
+use engipay_core::{Asset, Chain};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -113,36 +113,61 @@ impl BaseClient {
         &self.deposit_addresses
     }
 
+    fn add_custody_balance(
+        totals: &mut std::collections::HashMap<Asset, i128>,
+        asset: Asset,
+        balance: u128,
+        label: &str,
+    ) -> Result<(), ChainError> {
+        let balance = i128::try_from(balance).map_err(|_| {
+            ChainError::Unavailable(format!(
+                "{label} balance {balance} does not fit in the ledger's i128 range"
+            ))
+        })?;
+        let total = totals.entry(asset).or_insert(0);
+        *total = total.checked_add(balance).ok_or_else(|| {
+            ChainError::Unavailable(format!(
+                "total {label} balance does not fit in the ledger's i128 range"
+            ))
+        })?;
+        Ok(())
+    }
+
     /// Returns the current on-chain balances of all custody addresses.
     ///
     /// Queries `eth_getBalance` for native ETH and `eth_call(balanceOf)`
     /// against the USDC contract for each deposit address. Amounts are in
     /// the asset's ledger minor units (wei for ETH, 1e-6 USDC for USDC).
     pub async fn custody_balances(&self) -> Result<Vec<(engipay_core::Asset, i128)>, ChainError> {
-        use engipay_core::Asset;
-        let mut totals: std::collections::HashMap<Asset, i128> =
-            std::collections::HashMap::new();
+        let mut totals: std::collections::HashMap<Asset, i128> = std::collections::HashMap::new();
 
         for addr in self.deposit_addresses.iter() {
             // ETH balance — eth_getBalance returns a hex-encoded wei amount.
-            let eth_hex: String = self.rpc("eth_getBalance", serde_json::json!([addr, "latest"])).await?;
+            let eth_hex: String = self
+                .rpc("eth_getBalance", serde_json::json!([addr, "latest"]))
+                .await?;
             let eth_wei = u128::from_str_radix(eth_hex.trim_start_matches("0x"), 16)
                 .map_err(|e| ChainError::Unavailable(format!("unexpected eth_getBalance: {e}")))?;
-            *totals.entry(Asset::Eth).or_insert(0) += i128::from(eth_wei);
+            Self::add_custody_balance(&mut totals, Asset::Eth, eth_wei, "ETH")?;
 
             // USDC balance — balanceOf(address) ABI call.
             // Selector: keccak256("balanceOf(address)")[0..4] = 0x70a08231
-            let call_data = format!("0x70a08231000000000000000000000000{}", addr.trim_start_matches("0x"));
-            let usdc_hex: String = self.rpc(
-                "eth_call",
-                serde_json::json!([{
+            let call_data = format!(
+                "0x70a08231000000000000000000000000{}",
+                addr.trim_start_matches("0x")
+            );
+            let usdc_hex: String = self
+                .rpc(
+                    "eth_call",
+                    serde_json::json!([{
                     "to": self.network.usdc_contract(),
                     "data": call_data,
                 }, "latest"]),
-            ).await?;
+                )
+                .await?;
             let usdc_minor = u128::from_str_radix(usdc_hex.trim_start_matches("0x"), 16)
                 .map_err(|e| ChainError::Unavailable(format!("unexpected USDC balanceOf: {e}")))?;
-            *totals.entry(Asset::Usdc).or_insert(0) += i128::from(usdc_minor);
+            Self::add_custody_balance(&mut totals, Asset::Usdc, usdc_minor, "USDC")?;
         }
 
         Ok(totals.into_iter().collect())
@@ -538,6 +563,27 @@ mod tests {
             &["invalid".to_owned()],
         );
         assert!(matches!(result, Err(ChainError::Config(_))));
+    }
+
+    #[test]
+    fn custody_balance_conversion_checks_i128_boundary() {
+        let mut totals = std::collections::HashMap::new();
+        let maximum = i128::MAX as u128;
+
+        BaseClient::add_custody_balance(&mut totals, Asset::Eth, maximum, "ETH").unwrap();
+        assert_eq!(totals.get(&Asset::Eth), Some(&i128::MAX));
+
+        let error = BaseClient::add_custody_balance(
+            &mut totals,
+            Asset::Usdc,
+            maximum.saturating_add(1),
+            "USDC",
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            ChainError::Unavailable(message) if message.contains("does not fit")
+        ));
     }
 
     #[tokio::test]

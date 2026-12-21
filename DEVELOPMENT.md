@@ -80,6 +80,37 @@ docker compose run --rm toolbox cargo clippy --workspace --all-targets -- -D war
 docker compose run --rm toolbox cargo test --workspace
 ```
 
+#### Offline `sqlx` query cache
+
+CI builds the Rust workspace with `SQLX_OFFLINE=true`, so compile-time checked
+`sqlx::query!`, `sqlx::query_as!`, and `sqlx::query_scalar!` macros must have an
+up-to-date cache in `backend/.sqlx/`. Runtime queries (`sqlx::query`,
+`sqlx::query_as`, `sqlx::query_scalar`) do not use the cache.
+
+Whenever you add, remove, or edit a checked `sqlx::query*!` macro, regenerate
+`backend/.sqlx/` against a migrated Postgres database and commit the result:
+
+```bash
+cd backend
+export DATABASE_URL=postgres://engipay:ci-only-not-a-secret@localhost:5432/engipay
+
+# Apply migrations and refresh backend/.sqlx/
+sqlx migrate run --source migrations
+cargo sqlx prepare --workspace
+
+# Verify the cache matches the queries (same check CI runs)
+cargo sqlx prepare --check --workspace
+
+# Confirm the workspace checks cleanly without a database
+SQLX_OFFLINE=true cargo check --workspace --locked
+```
+
+If you do not have `sqlx-cli` installed:
+
+```bash
+cargo install sqlx-cli --no-default-features --features rustls,postgres --locked --version "^0.8"
+```
+
 ### 3. Database & Ledger Invariants (PostgreSQL)
 
 EngiPay's double-entry ledger is guarded by append-only database triggers. Validate the schema guarantees:
@@ -94,6 +125,21 @@ docker compose up -d --wait postgres
 # Run database integrity assertions
 bash ./scripts/test-db-guarantees.sh
 ```
+
+### 4. Seeding a Local Database
+
+To populate a local database with realistic data (users with balances in every
+asset, transfers, payments, money requests, withdrawals in each status, and a
+batch), run the seed script from `backend/`:
+
+```bash
+cd backend
+bash ./scripts/seed-local-db.sh
+```
+
+The script is safe to run more than once: re-running it does not duplicate
+data. It also refuses to run against non-local databases, so it cannot
+accidentally modify a shared or production database.
 
 ---
 
@@ -275,3 +321,25 @@ You now have a working session token that you can use to test all authenticated 
 ```javascript
 localStorage.setItem('engipay-token', 'your-token-here');
 ```
+
+## k6 Load Tests
+
+Run the balance, transaction and transfer load tests against local Docker
+Compose. The scripts and deterministic seed users live in `loadtest/`; see
+`loadtest/README.md` for full setup and baseline instructions.
+
+```bash
+cd backend
+POSTGRES_PASSWORD='ci-only-not-a-secret' JWT_SECRET='loadtest-only-secret-change-me' \
+  docker compose -f docker-compose.yml -f ../loadtest/docker-compose.loadtest.yml up -d --wait postgres api
+./../loadtest/seed.sh
+
+cd ..
+k6 run loadtest/balances.js
+k6 run loadtest/transactions.js
+k6 run loadtest/transfers.js
+```
+
+Each script requires p95 HTTP duration below 500 ms and an HTTP error rate below
+1%. Reset the stack with `docker compose ... down -v` before seeding if you need
+a clean ledger.

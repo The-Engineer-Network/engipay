@@ -147,6 +147,10 @@ docker compose run --rm -e STELLAR_CUSTODY_ACCOUNT=G... toolbox cargo run -p eng
 
 CI runs all of these on every pull request.
 
+## API reference
+
+The API reference is generated from the OpenAPI document and published to GitHub Pages on every push to `main`: https://the-engineer-network.github.io/engipay/
+
 ## Security
 
 EngiPay handles money, so the rules are strict and written down: exact integer money with no floating point, a ledger the database refuses to modify, keys only in the chain service, and no secrets in the repository. Dependency install scripts are never run in CI.
