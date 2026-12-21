@@ -9,12 +9,13 @@
 /// the quote and the order check agree on the same clock.
 pub const QUOTE_LIFETIME_SQL: &str = "2 minutes";
 
-/// The configured terms a quote is priced with.
+/// Decimal scale used to retain provider precision without floating point.
+pub const RATE_SCALE: i128 = 1_000_000;
+
+/// Fiat minor-unit price of one whole USDC, multiplied by RATE_SCALE.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Terms {
-    /// Fiat minor units that buy one whole unit of the asset.
     pub fiat_minor_per_unit: i128,
-    /// Fee in basis points (1/100 of a percent), taken from the fiat amount.
     pub fee_bps: u32,
 }
 
@@ -36,7 +37,7 @@ pub fn price(fiat_minor: i128, terms: Terms, asset_decimals: u32) -> Option<Pric
     let fee_minor = fiat_minor.checked_mul(i128::from(terms.fee_bps))? / 10_000;
     let net_minor = fiat_minor - fee_minor;
     let scale = 10_i128.checked_pow(asset_decimals)?;
-    let receive_minor = net_minor.checked_mul(scale)? / terms.fiat_minor_per_unit;
+    let receive_minor = net_minor.checked_mul(scale)?.checked_mul(RATE_SCALE)? / terms.fiat_minor_per_unit;
     if receive_minor <= 0 {
         return None;
     }
@@ -45,6 +46,15 @@ pub fn price(fiat_minor: i128, terms: Terms, asset_decimals: u32) -> Option<Pric
         fee_minor,
         receive_minor,
     })
+}
+
+/// Formats a rational USD-to-fiat rate to six decimal places.
+pub fn format_rate(numerator: i128, denominator: i128) -> Option<String> {
+    if numerator <= 0 || denominator <= 0 {
+        return None;
+    }
+    let scaled = numerator.checked_mul(RATE_SCALE)?.checked_div(denominator)?;
+    Some(format_fixed(scaled, 6))
 }
 
 /// Parses a fiat amount typed by the user ("5000", "5000.5", "5,000.50")
@@ -102,7 +112,7 @@ mod tests {
     use super::*;
 
     const TERMS: Terms = Terms {
-        fiat_minor_per_unit: 150_000,
+        fiat_minor_per_unit: 150_000 * RATE_SCALE,
         fee_bps: 100, // 1%
     };
 
@@ -120,7 +130,7 @@ mod tests {
         // GH₵500.00 = 50_000 pesewas. Fee 1% = 500 pesewas. Net 49_500 pesewas.
         // 49_500 pesewas / 1_200 pesewas-per-USDC = 41.25 USDC = 412_500_000 at 7dp.
         let terms = Terms {
-            fiat_minor_per_unit: 1_200,
+            fiat_minor_per_unit: 1_200 * RATE_SCALE,
             fee_bps: 100,
         };
         let priced = price(50_000, terms, 7).unwrap();
@@ -134,7 +144,7 @@ mod tests {
         // KSh1,000.00 = 100_000 cents. Fee 1% = 1_000 cents. Net 99_000 cents.
         // 99_000 cents / 13_000 cents-per-USDC = 7.6153846 USDC at 7dp.
         let terms = Terms {
-            fiat_minor_per_unit: 13_000,
+            fiat_minor_per_unit: 13_000 * RATE_SCALE,
             fee_bps: 100,
         };
         let priced = price(100_000, terms, 7).unwrap();
@@ -158,7 +168,7 @@ mod tests {
     fn an_amount_too_small_to_receive_anything_is_refused() {
         // 1 kobo at 10_000_000_000 kobo per USDC is less than one smallest unit.
         let expensive = Terms {
-            fiat_minor_per_unit: 10_000_000_000,
+            fiat_minor_per_unit: 10_000_000_000 * RATE_SCALE,
             fee_bps: 0,
         };
         assert_eq!(price(1, expensive, 7), None);
