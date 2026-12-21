@@ -429,12 +429,10 @@ mod tests {
     use crate::{AppState, router};
 
     /// ₦1,500 per USDC, 1% fee.
-    const KOBO_PER_USDC: i128 = 150_000;
     const FEE_BPS: u32 = 100;
 
     fn config() -> Config {
         let mut config = Config::for_tests();
-        config.buy_kobo_per_usdc = Some(KOBO_PER_USDC);
         config.buy_fee_bps = Some(FEE_BPS);
         config
     }
@@ -601,7 +599,7 @@ mod tests {
         assert_eq!(quote["naira_kobo"], "500000");
         assert_eq!(quote["fee_kobo"], "5000");
         assert_eq!(quote["receive"], "3.3000000");
-        assert_eq!(quote["kobo_per_unit"], KOBO_PER_USDC.to_string());
+        assert_eq!(quote["kobo_per_unit"], (150_000i128 * buy::RATE_SCALE).to_string());
         assert!(quote["expires_at"].as_str().is_some_and(|s| !s.is_empty()));
         let quote_id = quote["id"].as_str().unwrap().to_owned();
 
@@ -639,8 +637,8 @@ mod tests {
         assert_eq!(quote["asset"], "USDC");
         assert_eq!(quote["naira_kobo"], "50000");
         assert_eq!(quote["fee_kobo"], "500");
-        assert_eq!(quote["receive"], "0.3300000");
-        assert_eq!(quote["kobo_per_unit"], KOBO_PER_USDC.to_string());
+        assert_eq!(quote["receive"], "41.2500000");
+        assert_eq!(quote["kobo_per_unit"], (1_200i128 * buy::RATE_SCALE).to_string());
         let methods = quote["payment_methods"].as_array().unwrap();
         assert!(methods.iter().any(|m| m == "momo"), "{quote}");
         let quote_id = quote["id"].as_str().unwrap().to_owned();
@@ -676,8 +674,8 @@ mod tests {
         assert_eq!(quote["asset"], "USDC");
         assert_eq!(quote["naira_kobo"], "150000");
         assert_eq!(quote["fee_kobo"], "1500");
-        assert_eq!(quote["receive"], "0.9900000");
-        assert_eq!(quote["kobo_per_unit"], KOBO_PER_USDC.to_string());
+        assert_eq!(quote["receive"], "11.4230769");
+        assert_eq!(quote["kobo_per_unit"], (13_000i128 * buy::RATE_SCALE).to_string());
         let methods = quote["payment_methods"].as_array().unwrap();
         assert!(methods.iter().any(|m| m == "momo"), "{quote}");
         let quote_id = quote["id"].as_str().unwrap().to_owned();
