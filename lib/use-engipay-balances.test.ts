@@ -2,7 +2,12 @@
 import { register } from "node:module"
 import { after, afterEach, before, describe, it } from "node:test"
 import assert from "node:assert/strict"
-import { installHookEnv, jsonResponse, waitFor } from "./test-hook-env.ts"
+import {
+  deferred,
+  installHookEnv,
+  jsonResponse,
+  waitFor,
+} from "./test-hook-env.ts"
 
 // The hooks use the "@/" alias and import React hooks. Redirect those to the
 // test-only resolver before dynamically importing the hook below.
@@ -84,5 +89,22 @@ describe("useEngiPayBalances", () => {
     assert.deepEqual(view.current.balances, [])
     assert.equal(view.current.isLoading, false)
     view.unmount()
+  })
+
+  it("does not update balances after unmounting during a request", async () => {
+    const response = deferred<Response>()
+    env = installHookEnv("session-token", () => response.promise)
+
+    const view = renderHook(() => useEngiPayBalances())
+    assert.equal(view.current.isLoading, true)
+    await waitFor(() => env?.calls.length === 1)
+
+    view.unmount()
+    response.resolve(jsonResponse({ balances: [{ asset: "USDC", available: "5", held: "0" }] }))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    assert.equal(view.current.isLoading, true)
+    assert.deepEqual(view.current.balances, [])
+    assert.equal(view.current.error, null)
   })
 })

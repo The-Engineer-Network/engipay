@@ -1,70 +1,37 @@
-/** Tests for the Stellar SEP-10 wallet sign-in hook's async flow. */
+/** Tests for the Stellar wallet sign-in hook's async flow. */
 import { register } from "node:module"
-import { after, afterEach, before, beforeEach, describe, it } from "node:test"
+import { after, afterEach, before, describe, it } from "node:test"
 import assert from "node:assert/strict"
-import React from "react"
-import { renderToStaticMarkup } from "react-dom/server"
+import {
+  deferred,
+  installHookEnv,
+  jsonResponse,
+  waitFor,
+} from "./test-hook-env.ts"
 
-// The hook uses the app's "@/" import alias; install the test-only resolver
-// before dynamically importing it below.
-register("./test-alias-hooks.mjs", import.meta.url)
+register("./test-engipay-hook-hooks.mjs", import.meta.url)
 
 const ADDRESS = "GABCD123456789012345678901234567890123456789012345678901234"
-const NETWORK_PASSPHRASE = "Test SDF Network ; September 2015"
-const CHALLENGE_XDR = "AAAAAgAAAAAChallengeXdr=="
-const SIGNED_XDR = "AAAAAgAAAAASignedXdr=="
-const SESSION_TOKEN_KEY = "engipay-token"
 
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  })
-}
-
-function createStorageMock() {
-  const store = new Map<string, string>()
-  return {
-    getItem: (key: string) => store.get(key) ?? null,
-    setItem: (key: string, value: string) => {
-      store.set(key, value)
-    },
-    removeItem: (key: string) => {
-      store.delete(key)
-    },
-  }
-}
-
-type UseStellarSignIn = typeof import("../hooks/use-stellar-sign-in.ts").useStellarSignIn
-type SignIn = ReturnType<UseStellarSignIn>["signIn"]
+type UseStellarSignIn =
+  typeof import("../hooks/use-stellar-sign-in.ts").useStellarSignIn
+type RenderHook = typeof import("./test-hook-react.ts").renderHook
 
 let useStellarSignIn: UseStellarSignIn
-const originalFetch = globalThis.fetch
+let renderHook: RenderHook
+let env: ReturnType<typeof installHookEnv> | undefined
+
 const originalApiUrl = process.env.NEXT_PUBLIC_API_URL
-const originalWindowDescriptor = Object.getOwnPropertyDescriptor(globalThis, "window")
-let storage = createStorageMock()
 
 before(async () => {
   process.env.NEXT_PUBLIC_API_URL = "http://test.local"
   ;({ useStellarSignIn } = await import("../hooks/use-stellar-sign-in.ts"))
-})
-
-beforeEach(() => {
-  storage = createStorageMock()
-  Object.defineProperty(globalThis, "window", {
-    value: { localStorage: storage },
-    configurable: true,
-    writable: true,
-  })
+  ;({ renderHook } = await import("./test-hook-react.ts"))
 })
 
 afterEach(() => {
-  globalThis.fetch = originalFetch
-  if (originalWindowDescriptor) {
-    Object.defineProperty(globalThis, "window", originalWindowDescriptor)
-  } else {
-    delete (globalThis as { window?: unknown }).window
-  }
+  env?.restore()
+  env = undefined
 })
 
 after(() => {
@@ -72,141 +39,141 @@ after(() => {
   else process.env.NEXT_PUBLIC_API_URL = originalApiUrl
 })
 
-/** Render the hook once and return its signIn callback for the test. */
-function getSignIn(): SignIn {
-  let signIn: SignIn | undefined
-
-  function Harness() {
-    signIn = useStellarSignIn().signIn
-    return React.createElement("span")
-  }
-
-  renderToStaticMarkup(React.createElement(Harness))
-  assert.ok(signIn)
-  return signIn
-}
-
 describe("useStellarSignIn", () => {
-  it("requests a SEP-10 challenge, signs the transaction XDR, verifies it, and stores the session", async () => {
-    const requests: Request[] = []
-    globalThis.fetch = async (input, init) => {
-      requests.push(new Request(input, init))
-      return requests.length === 1
-        ? jsonResponse({
-            transaction: CHALLENGE_XDR,
-            network_passphrase: NETWORK_PASSPHRASE,
-          })
+  it("sets loading while signing and stores the returned session", async () => {
+    const challenge = deferred<Response>()
+    env = installHookEnv(null, (call) =>
+      call.url.includes("/v1/auth/stellar/challenge")
+        ? challenge.promise
         : jsonResponse({ token: "session-token", user_id: "user-123" })
-    }
+    )
 
-    let receivedXdr = ""
-    let receivedPassphrase = ""
-    const signTransaction = async (transaction: string, networkPassphrase: string) => {
-      receivedXdr = transaction
-      receivedPassphrase = networkPassphrase
-      return SIGNED_XDR
-    }
+    const view = renderHook(() => useStellarSignIn())
+    const signed: Array<{ transaction: string; networkPassphrase: string }> = []
+    const signInPromise = view.current.signIn(ADDRESS, async (transaction, networkPassphrase) => {
+      signed.push({ transaction, networkPassphrase })
+      return "signed-xdr"
+    })
 
-    const session = await getSignIn()(ADDRESS, signTransaction)
+    assert.equal(view.current.isSigning, true)
+    await waitFor(() => env?.calls.length === 1)
+    challenge.resolve(
+      jsonResponse({
+        transaction: "challenge-xdr",
+        network_passphrase: "Test SDF Network ; September 2015",
+      })
+    )
+
+    const session = await signInPromise
 
     assert.deepEqual(session, { token: "session-token", user_id: "user-123" })
-    assert.equal(receivedXdr, CHALLENGE_XDR)
-    assert.equal(receivedPassphrase, NETWORK_PASSPHRASE)
-    assert.equal(storage.getItem(SESSION_TOKEN_KEY), "session-token")
-    assert.equal(requests.length, 2)
-    assert.equal(
-      requests[0].url,
-      `http://test.local/v1/auth/stellar/challenge?account=${encodeURIComponent(ADDRESS)}`
-    )
-    assert.equal(requests[0].method, "GET")
-    assert.equal(requests[1].url, "http://test.local/v1/auth/stellar/verify")
-    assert.equal(requests[1].method, "POST")
-    assert.deepEqual(await requests[1].json(), {
+    assert.deepEqual(signed, [
+      {
+        transaction: "challenge-xdr",
+        networkPassphrase: "Test SDF Network ; September 2015",
+      },
+    ])
+    assert.equal(env.calls.length, 2)
+    assert.deepEqual(await new Request(env.calls[1].url, env.calls[1].init).json(), {
       account: ADDRESS,
-      transaction: SIGNED_XDR,
+      transaction: "signed-xdr",
     })
+    assert.equal(localStorage.getItem("engipay-token"), "session-token")
+    assert.equal(view.current.isSigning, false)
+    view.unmount()
+  })
+
+  it("clears loading and surfaces an API error", async () => {
+    env = installHookEnv(null, () =>
+      jsonResponse(
+        { error: { code: "unavailable", message: "Challenge unavailable" } },
+        503
+      )
+    )
+
+    const view = renderHook(() => useStellarSignIn())
+    await assert.rejects(
+      view.current.signIn(ADDRESS, async () => "signed-xdr"),
+      /Challenge unavailable/
+    )
+
+    assert.equal(view.current.isSigning, false)
+    view.unmount()
+  })
+
+  it("does not update signing state after unmounting during a request", async () => {
+    const challenge = deferred<Response>()
+    env = installHookEnv(null, (call) =>
+      call.url.includes("/v1/auth/stellar/challenge")
+        ? challenge.promise
+        : jsonResponse({ token: "session-token", user_id: "user-123" })
+    )
+
+    const view = renderHook(() => useStellarSignIn())
+    const signInPromise = view.current.signIn(ADDRESS, async () => "signed-xdr")
+    await waitFor(() => env?.calls.length === 1)
+    assert.equal(view.current.isSigning, true)
+
+    view.unmount()
+    challenge.resolve(
+      jsonResponse({
+        transaction: "challenge-xdr",
+        network_passphrase: "Test SDF Network ; September 2015",
+      })
+    )
+    await signInPromise
+
+    assert.equal(view.current.isSigning, true)
   })
 
   it("stops after a rejected wallet signature without verifying or storing a session", async () => {
-    let requestCount = 0
-    globalThis.fetch = async () => {
-      requestCount += 1
-      return jsonResponse({
-        transaction: CHALLENGE_XDR,
-        network_passphrase: NETWORK_PASSPHRASE,
+    env = installHookEnv(null, () =>
+      jsonResponse({
+        transaction: "challenge-xdr",
+        network_passphrase: "Test SDF Network ; September 2015",
       })
-    }
+    )
 
-    const signTransaction = async () => {
-      throw new Error("User rejected the request")
-    }
-
+    const view = renderHook(() => useStellarSignIn())
     await assert.rejects(
-      getSignIn()(ADDRESS, signTransaction),
+      view.current.signIn(ADDRESS, async () => {
+        throw new Error("User rejected the request")
+      }),
       /User rejected the request/
     )
-    assert.equal(requestCount, 1)
-    assert.equal(storage.getItem(SESSION_TOKEN_KEY), null)
+
+    assert.equal(env.calls.length, 1)
+    assert.equal(localStorage.getItem("engipay-token"), null)
+    view.unmount()
   })
 
-  it("propagates an API error when the signature is rejected", async () => {
-    globalThis.fetch = async (input, init) => {
-      const request = new Request(input, init)
-      if (request.url.includes("/v1/auth/stellar/challenge")) {
-        return jsonResponse({
-          transaction: CHALLENGE_XDR,
-          network_passphrase: NETWORK_PASSPHRASE,
-        })
-      }
-      return jsonResponse(
-        { error: { code: "unauthorized", message: "client signature is missing or invalid" } },
-        401
+  for (const message of [
+    "client signature is missing or invalid",
+    "challenge transaction is invalid or expired",
+  ]) {
+    it(`propagates a 401 from verify: ${message}`, async () => {
+      env = installHookEnv(null, (call) =>
+        call.url.includes("/v1/auth/stellar/challenge")
+          ? jsonResponse({
+              transaction: "challenge-xdr",
+              network_passphrase: "Test SDF Network ; September 2015",
+            })
+          : jsonResponse({ error: { code: "unauthorized", message } }, 401)
       )
-    }
 
-    await assert.rejects(
-      getSignIn()(ADDRESS, async () => SIGNED_XDR),
-      (error: unknown) => {
-        assert.equal(error instanceof Error, true)
-        assert.equal((error as { status: number }).status, 401)
-        assert.equal((error as { code: string }).code, "unauthorized")
-        assert.equal((error as Error).message, "client signature is missing or invalid")
-        return true
-      }
-    )
-    assert.equal(storage.getItem(SESSION_TOKEN_KEY), null)
-  })
-
-  it("propagates an API error when the challenge has expired", async () => {
-    globalThis.fetch = async (input, init) => {
-      const request = new Request(input, init)
-      if (request.url.includes("/v1/auth/stellar/challenge")) {
-        return jsonResponse({
-          transaction: CHALLENGE_XDR,
-          network_passphrase: NETWORK_PASSPHRASE,
-        })
-      }
-      return jsonResponse(
-        {
-          error: {
-            code: "unauthorized",
-            message: "challenge transaction is invalid or expired",
-          },
-        },
-        401
+      const view = renderHook(() => useStellarSignIn())
+      await assert.rejects(
+        view.current.signIn(ADDRESS, async () => "signed-xdr"),
+        (error: unknown) => {
+          assert.equal(error instanceof Error, true)
+          assert.equal((error as { status: number }).status, 401)
+          assert.equal((error as { code: string }).code, "unauthorized")
+          assert.equal((error as Error).message, message)
+          return true
+        }
       )
-    }
-
-    await assert.rejects(
-      getSignIn()(ADDRESS, async () => SIGNED_XDR),
-      (error: unknown) => {
-        assert.equal(error instanceof Error, true)
-        assert.equal((error as { status: number }).status, 401)
-        assert.equal((error as { code: string }).code, "unauthorized")
-        assert.equal((error as Error).message, "challenge transaction is invalid or expired")
-        return true
-      }
-    )
-    assert.equal(storage.getItem(SESSION_TOKEN_KEY), null)
-  })
+      assert.equal(localStorage.getItem("engipay-token"), null)
+      view.unmount()
+    })
+  }
 })

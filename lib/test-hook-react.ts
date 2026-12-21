@@ -2,10 +2,9 @@
  * Minimal hook runtime used by the hook tests.
  *
  * The unit tests run under `node --test` with no DOM and no React test
- * renderer. This file implements just enough of useState / useEffect /
- * useCallback to execute a real hook function, run its effects and observe the
- * state it returns. It is mapped to the `react` specifier by the test-only
- * resolver in test-engipay-hook-hooks.mjs.
+ * renderer. This file implements the state, effect, ref, memo and callback
+ * hooks needed to execute a real hook function and observe its result. It is
+ * mapped to the `react` specifier by the test-only resolver.
  */
 type Deps = readonly unknown[] | undefined
 type Cleanup = () => void
@@ -38,6 +37,8 @@ interface HookInstance {
   effectIndex: number
   result: unknown
   mounted: boolean
+  flushingEffects: boolean
+  needsRender: boolean
 }
 
 let currentInstance: HookInstance | undefined
@@ -58,21 +59,29 @@ function flushEffects(inst: HookInstance): void {
   const pending = inst.pending
   inst.pending = []
 
-  for (const { index, effect, deps } of pending) {
-    const previous = inst.effects.get(index)
-    if (previous && sameDeps(previous.deps, deps)) {
-      inst.effects.set(index, { deps, cleanup: previous.cleanup })
-      continue
+  inst.flushingEffects = true
+  try {
+    for (const { index, effect, deps } of pending) {
+      const previous = inst.effects.get(index)
+      if (previous && sameDeps(previous.deps, deps)) {
+        inst.effects.set(index, { deps, cleanup: previous.cleanup })
+        continue
+      }
+
+      previous?.cleanup?.()
+      const entry: EffectEntry = { deps }
+      inst.effects.set(index, entry)
+
+      const cleanup = effect()
+      entry.cleanup = typeof cleanup === "function" ? (cleanup as Cleanup) : undefined
     }
+  } finally {
+    inst.flushingEffects = false
+  }
 
-    previous?.cleanup?.()
-    // Record the effect before running it: the callback may set state, which
-    // re-renders synchronously and must not start this effect a second time.
-    const entry: EffectEntry = { deps }
-    inst.effects.set(index, entry)
-
-    const cleanup = effect()
-    entry.cleanup = typeof cleanup === "function" ? (cleanup as Cleanup) : undefined
+  if (inst.needsRender && inst.mounted) {
+    inst.needsRender = false
+    render(inst)
   }
 }
 
@@ -112,6 +121,10 @@ export function useState<S>(
       typeof next === "function" ? (next as (previous: S) => S)(state.value as S) : next
     if (Object.is(value, state.value)) return
     state.value = value
+    if (inst.flushingEffects) {
+      inst.needsRender = true
+      return
+    }
     render(inst)
   }
 
@@ -121,6 +134,19 @@ export function useState<S>(
 export function useEffect(effect: Effect, deps?: Deps): void {
   const inst = instance()
   inst.pending.push({ index: inst.effectIndex++, effect, deps })
+}
+
+export function useRef<T>(initialValue: T): { current: T } {
+  const inst = instance()
+  const index = inst.stateIndex++
+  let entry = inst.entries[index]
+
+  if (!entry) {
+    entry = { value: { current: initialValue } }
+    inst.entries[index] = entry
+  }
+
+  return entry.value as { current: T }
 }
 
 export function useCallback<F extends (...args: never[]) => unknown>(
@@ -141,6 +167,18 @@ export function useCallback<F extends (...args: never[]) => unknown>(
     callback: callback as (...args: never[]) => unknown,
   }
   return callback
+}
+
+export function useMemo<T>(factory: () => T, deps?: Deps): T {
+  const inst = instance()
+  const index = inst.stateIndex++
+  const previous = inst.entries[index]
+
+  if (previous && sameDeps(previous.deps, deps)) return previous.value as T
+
+  const value = factory()
+  inst.entries[index] = { value, deps }
+  return value
 }
 
 export interface HookHandle<T> {
@@ -166,6 +204,8 @@ export function renderHook<T>(
     effectIndex: 0,
     result: undefined,
     mounted: true,
+    flushingEffects: false,
+    needsRender: false,
   }
   render(inst)
 
