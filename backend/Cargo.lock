@@ -570,8 +570,8 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
- "uuid",
  "reqwest",
+ "uuid",
 ]
 
 [[package]]
