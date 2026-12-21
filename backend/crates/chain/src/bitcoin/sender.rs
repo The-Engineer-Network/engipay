@@ -34,10 +34,15 @@
 use std::fmt;
 
 use engipay_core::{Asset, Money};
+use uuid::Uuid;
 use thiserror::Error;
 use tracing::info;
 
 use super::Txid;
+use super::esplora::BitcoinEsploraClient;
+use super::utxo::UtxoWatcher;
+use crate::ChainError;
+use crate::withdrawals::{StatusUpdate, WithdrawalError, WithdrawalStatus, WithdrawalStore};
 
 /// Minimum output value (dust threshold) in satoshis.
 /// Outputs below this are uneconomical and should not be created.
@@ -75,11 +80,43 @@ pub enum BitcoinSenderError {
     #[error("broadcast failed: {0}")]
     BroadcastFailed(String),
 
+    #[error("Bitcoin broadcast endpoint is temporarily unavailable: {0}")]
+    BroadcastUnavailable(String),
+
+    #[error("Bitcoin transaction was rejected by the network: {0}")]
+    BroadcastRejected(String),
+
     #[error("RPC error: {0}")]
     RpcError(String),
 
     #[error("no UTXOs available for coin selection")]
     NoUtxos,
+
+    #[error("withdrawal {id} is {status}, not awaiting Bitcoin broadcast")]
+    WithdrawalNotPending { id: Uuid, status: WithdrawalStatus },
+
+    #[error("withdrawal {id} does not match the requested Bitcoin amount or destination")]
+    WithdrawalRequestMismatch { id: Uuid },
+
+    #[error("withdrawal {id} already records transaction {existing}, not prepared transaction {prepared}")]
+    ExistingTransactionMismatch {
+        id: Uuid,
+        existing: String,
+        prepared: String,
+    },
+
+    #[error("withdrawal {id} already records fee {existing}, not prepared fee {prepared}")]
+    ExistingFeeMismatch {
+        id: Uuid,
+        existing: Money,
+        prepared: Money,
+    },
+
+    #[error("Esplora accepted transaction {txid}, but its withdrawal record could not be saved: {reason}")]
+    BroadcastRecordFailed { txid: String, reason: String },
+
+    #[error("withdrawal persistence failed: {0}")]
+    WithdrawalStore(String),
 }
 
 /// A Bitcoin UTXO available for spending.
@@ -363,12 +400,22 @@ impl SenderConfig {
 pub struct BitcoinWithdrawalSender<S: BitcoinSigner> {
     signer: S,
     config: SenderConfig,
+    esplora: BitcoinEsploraClient,
 }
 
 impl<S: BitcoinSigner> BitcoinWithdrawalSender<S> {
     /// Creates a new Bitcoin withdrawal sender with the given signer and config.
     pub fn new(signer: S, config: SenderConfig) -> Self {
-        Self { signer, config }
+        let esplora = BitcoinEsploraClient::new(
+            config.esplora_url.clone(),
+            UtxoWatcher::new(),
+            Vec::new(),
+        );
+        Self {
+            signer,
+            config,
+            esplora,
+        }
     }
 
     /// Builds, signs, and broadcasts a withdrawal transaction.
@@ -379,7 +426,7 @@ impl<S: BitcoinSigner> BitcoinWithdrawalSender<S> {
     /// 2. Selects coins using largest-first strategy
     /// 3. Calculates fee and change
     /// 4. Signs the transaction
-    /// 5. Broadcasts to the network (placeholder)
+    /// 5. Broadcasts the signed transaction through Esplora `POST /tx`.
     ///
     /// # Returns
     ///
@@ -389,11 +436,39 @@ impl<S: BitcoinSigner> BitcoinWithdrawalSender<S> {
     ///
     /// - [`BitcoinSenderError::MainnetRefused`] if the signer refuses mainnet
     /// - [`BitcoinSenderError::InsufficientFunds`] if UTXOs cannot cover amount + fee
-    /// - [`BitcoinSenderError::BroadcastFailed`] if the network rejects the transaction
-    pub async fn send_withdrawal(
+    /// - [`BitcoinSenderError::BroadcastRejected`] if the network rejects the transaction
+    /// - [`BitcoinSenderError::BroadcastUnavailable`] if Esplora cannot be reached
+    pub async fn send_withdrawal<W: WithdrawalStore>(
         &self,
+        store: &W,
+        withdrawal_id: Uuid,
         request: &WithdrawalRequest,
     ) -> Result<PreparedTransaction, BitcoinSenderError> {
+        // Bind the outgoing transaction to the persisted withdrawal. This
+        // prevents a caller from broadcasting a different amount or
+        // destination under an existing withdrawal ID.
+        let withdrawal = store
+            .get(withdrawal_id)
+            .await
+            .map_err(|error| BitcoinSenderError::WithdrawalStore(error.to_string()))?;
+        if !matches!(
+            withdrawal.status,
+            WithdrawalStatus::PendingBroadcast
+                | WithdrawalStatus::Broadcasting
+                | WithdrawalStatus::BroadcastAccepted
+        ) {
+            return Err(BitcoinSenderError::WithdrawalNotPending {
+                id: withdrawal_id,
+                status: withdrawal.status,
+            });
+        }
+        if withdrawal.amount.asset != Asset::Btc
+            || u64::try_from(withdrawal.amount.minor).ok() != Some(request.amount_sats)
+            || withdrawal.destination != request.destination
+        {
+            return Err(BitcoinSenderError::WithdrawalRequestMismatch { id: withdrawal_id });
+        }
+
         // 1. List available UTXOs
         let utxos = self.signer.list_utxos().await?;
 
@@ -410,27 +485,63 @@ impl<S: BitcoinSigner> BitcoinWithdrawalSender<S> {
             .sign_withdrawal(request, &selection, &self.config.change_address)
             .await?;
 
-        // 4. Broadcast via Esplora POST /tx
+        // 4. Broadcast through the shared Esplora client. Duplicate broadcasts
+        // are successful; transient node failures and permanent rejections
+        // remain distinguishable for safe retry handling.
         let txid_hex = hex::encode(prepared.txid.as_bytes());
-        let raw_hex = hex::encode(&prepared.raw_tx);
-        let broadcast_url = format!("{}/tx", self.config.esplora_url.trim_end_matches('/'));
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(20))
-            .build()
-            .map_err(|e| BitcoinSenderError::BroadcastFailed(e.to_string()))?;
-        let resp = http
-            .post(&broadcast_url)
-            .body(raw_hex)
-            .send()
-            .await
-            .map_err(|e| BitcoinSenderError::BroadcastFailed(e.to_string()))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(BitcoinSenderError::BroadcastFailed(format!(
-                "esplora returned HTTP {status}: {body}"
-            )));
+        let actual_network_fee = Money::from_minor(Asset::Btc, i128::from(prepared.fee_sats));
+
+        // A previous attempt may already have written the accepted transaction
+        // details before its caller observed success. Never broadcast a newly
+        // prepared, different transaction for that withdrawal ID.
+        if let Some(existing) = withdrawal.tx_hash.as_deref() {
+            if !existing.eq_ignore_ascii_case(&txid_hex) {
+                return Err(BitcoinSenderError::ExistingTransactionMismatch {
+                    id: withdrawal_id,
+                    existing: existing.to_owned(),
+                    prepared: txid_hex,
+                });
+            }
         }
+        if let Some(existing) = withdrawal.actual_network_fee {
+            if existing != actual_network_fee {
+                return Err(BitcoinSenderError::ExistingFeeMismatch {
+                    id: withdrawal_id,
+                    existing,
+                    prepared: actual_network_fee,
+                });
+            }
+        }
+
+        self.esplora
+            .broadcast(&prepared.raw_tx, &prepared.txid)
+            .await
+            .map_err(|error| match error {
+                ChainError::Unavailable(reason) => {
+                    BitcoinSenderError::BroadcastUnavailable(reason)
+                }
+                ChainError::Rejected(reason) => BitcoinSenderError::BroadcastRejected(reason),
+                other => BitcoinSenderError::BroadcastUnavailable(other.to_string()),
+            })?;
+
+        // Persist the network-accepted txid and actual fee together with the
+        // accepted status. A different txid or fee is rejected by the store.
+        store
+            .transition(
+                withdrawal_id,
+                WithdrawalStatus::BroadcastAccepted,
+                StatusUpdate {
+                    tx_hash: Some(txid_hex.clone()),
+                    confirmed_ledger: None,
+                    actual_network_fee: Some(actual_network_fee),
+                },
+            )
+            .await
+            .map_err(|error: WithdrawalError| BitcoinSenderError::BroadcastRecordFailed {
+                txid: txid_hex.clone(),
+                reason: error.to_string(),
+            })?;
+
         info!(
             txid = %txid_hex,
             amount = request.amount_sats,
@@ -661,7 +772,21 @@ mod tests {
             .unwrap()
             .with_utxos(utxos);
 
-        let config = SenderConfig::new("tb1qchange...".to_owned(), "https://blockstream.info/testnet/api".to_owned());
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let expected_txid = Txid::from_bytes([0xaa; 32]);
+        let expected_txid_hex = hex::encode(expected_txid.as_bytes());
+        Mock::given(method("POST"))
+            .and(path("/tx"))
+            .and(body_string_contains("01000000"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(expected_txid_hex.clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let config = SenderConfig::new("tb1qchange...".to_owned(), server.uri());
         let sender = BitcoinWithdrawalSender::new(signer, config);
 
         let request = WithdrawalRequest::new(
@@ -669,12 +794,30 @@ mod tests {
             Money::from_minor(Asset::Btc, 60_000),
         )
         .unwrap();
+        let mut withdrawal_record =
+            crate::withdrawals::fake::pending(Asset::Btc, 60_000, 500);
+        withdrawal_record.destination = request.destination.clone();
+        let withdrawal_id = withdrawal_record.id;
+        let store = crate::withdrawals::fake::FakeWithdrawalStore::with(withdrawal_record);
 
-        let prepared = sender.send_withdrawal(&request).await.unwrap();
+        let prepared = sender
+            .send_withdrawal(&store, withdrawal_id, &request)
+            .await
+            .unwrap();
 
-        // Should select 50_000 + 30_000 = 80_000
+        // The sender returns the accepted transaction and persists its txid
+        // and actual fee against the matching withdrawal record.
+        assert_eq!(prepared.txid, expected_txid);
+        let saved = store.snapshot(withdrawal_id);
+        assert_eq!(saved.status, WithdrawalStatus::BroadcastAccepted);
+        assert_eq!(saved.tx_hash.as_deref(), Some(expected_txid_hex.as_str()));
+        assert_eq!(
+            saved.actual_network_fee,
+            Some(Money::from_minor(Asset::Btc, 452))
+        );
+        // Should select 50_000 + 30_000 = 80_000.
         assert_eq!(prepared.inputs.len(), 2);
-        assert!(prepared.fee_sats > 0);
+        assert_eq!(prepared.fee_sats, 452);
         // 80_000 in, 60_000 out, so the change is 20_000 less the fee.
         assert!(prepared.change_sats < 20_000);
     }

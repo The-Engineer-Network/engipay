@@ -124,6 +124,8 @@ pub struct Withdrawal {
     pub amount: Money,
     /// Locked in the hold with the principal; booked to `Fees` on settlement.
     pub fee: Money,
+    /// Actual network fee returned by the signer when the transaction is broadcast.
+    pub actual_network_fee: Option<Money>,
     pub destination: String,
     pub hold_reference: String,
     pub tx_hash: Option<String>,
@@ -136,6 +138,8 @@ pub struct Withdrawal {
 pub struct StatusUpdate {
     pub tx_hash: Option<String>,
     pub confirmed_ledger: Option<u64>,
+    /// Actual fee paid by the broadcast transaction, in the withdrawal asset.
+    pub actual_network_fee: Option<Money>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -153,6 +157,18 @@ pub enum WithdrawalError {
         id: Uuid,
         existing: String,
         attempted: String,
+    },
+    #[error("withdrawal {id} already has network fee {existing}, not {attempted}")]
+    FeeConflict {
+        id: Uuid,
+        existing: Money,
+        attempted: Money,
+    },
+    #[error("withdrawal {id} network fee asset {actual:?} does not match withdrawal asset {expected:?}")]
+    FeeAssetMismatch {
+        id: Uuid,
+        expected: Asset,
+        actual: Asset,
     },
     #[error("withdrawal store: {0}")]
     Database(String),
@@ -187,6 +203,26 @@ pub fn check_transition(
                 id: current.id,
                 existing: existing.clone(),
                 attempted: attempted.clone(),
+            });
+        }
+    }
+    if let Some(attempted) = update.actual_network_fee.as_ref() {
+        if attempted.asset != current.fee.asset {
+            return Err(WithdrawalError::FeeAssetMismatch {
+                id: current.id,
+                expected: current.fee.asset,
+                actual: attempted.asset,
+            });
+        }
+    }
+    if let (Some(existing), Some(attempted)) =
+        (&current.actual_network_fee, &update.actual_network_fee)
+    {
+        if existing != attempted {
+            return Err(WithdrawalError::FeeConflict {
+                id: current.id,
+                existing: *existing,
+                attempted: *attempted,
             });
         }
     }
@@ -225,7 +261,8 @@ impl WithdrawalStore for PgWithdrawalStore {
     async fn get(&self, id: Uuid) -> Result<Withdrawal, WithdrawalError> {
         let row = sqlx::query(
             "SELECT id, user_id, asset, amount::text AS amount, \
-                    estimated_network_fee::text AS estimated_network_fee, destination, \
+                    estimated_network_fee::text AS estimated_network_fee, \
+                    actual_network_fee::text AS actual_network_fee, destination, \
                     hold_reference, \
                     tx_hash, confirmed_ledger, status \
              FROM withdrawals WHERE id = $1",
@@ -246,6 +283,15 @@ impl WithdrawalStore for PgWithdrawalStore {
                 .map(|minor| Money::from_minor(asset, minor))
                 .map_err(|_| corrupt(id, column))
         };
+        let actual_network_fee = row
+            .get::<Option<String>, _>("actual_network_fee")
+            .map(|value| {
+                value
+                    .parse::<i128>()
+                    .map(|minor| Money::from_minor(asset, minor))
+                    .map_err(|_| corrupt(id, "actual_network_fee"))
+            })
+            .transpose()?;
         let confirmed_ledger = row
             .get::<Option<i64>, _>("confirmed_ledger")
             .map(|ledger| u64::try_from(ledger).map_err(|_| corrupt(id, "confirmed_ledger")))
@@ -258,6 +304,7 @@ impl WithdrawalStore for PgWithdrawalStore {
             user: UserId::from_uuid(row.get("user_id")),
             amount: minor("amount")?,
             fee: minor("estimated_network_fee")?,
+            actual_network_fee,
             destination: row.get("destination"),
             // A row without one predates migration 0013. Settling it would mean
             // guessing which hold to settle, so it is refused instead.
@@ -283,6 +330,14 @@ impl WithdrawalStore for PgWithdrawalStore {
                     .map_err(|_| WithdrawalError::Database("ledger out of range".to_owned()))
             })
             .transpose()?;
+        let actual_network_fee = update
+            .actual_network_fee
+            .as_ref()
+            .map(|fee| fee.minor.to_string());
+        let actual_network_fee_asset = update
+            .actual_network_fee
+            .as_ref()
+            .map(|fee| fee.asset.to_string());
         let allowed_from: Vec<&str> = WithdrawalStatus::allowed_from(to)
             .into_iter()
             .map(WithdrawalStatus::as_str)
@@ -295,15 +350,20 @@ impl WithdrawalStore for PgWithdrawalStore {
              SET status = $2, \
                  tx_hash = COALESCE($3, tx_hash), \
                  confirmed_ledger = COALESCE($4, confirmed_ledger), \
+                 actual_network_fee = COALESCE($5::numeric, actual_network_fee), \
                  updated_at = now() \
              WHERE id = $1 \
-               AND status = ANY($5) \
-               AND ($3::text IS NULL OR tx_hash IS NULL OR tx_hash = $3)",
+               AND (status = ANY($7) OR status = $2) \
+               AND ($3::text IS NULL OR tx_hash IS NULL OR tx_hash = $3) \
+               AND ($5::numeric IS NULL OR (asset = $6 AND \
+                    (actual_network_fee IS NULL OR actual_network_fee = $5::numeric)))",
         )
         .bind(id)
         .bind(to.as_str())
         .bind(update.tx_hash.as_deref())
         .bind(confirmed_ledger)
+        .bind(actual_network_fee)
+        .bind(actual_network_fee_asset)
         .bind(&allowed_from)
         .execute(&self.pool)
         .await
@@ -384,6 +444,9 @@ pub(crate) mod fake {
             if update.confirmed_ledger.is_some() {
                 row.confirmed_ledger = update.confirmed_ledger;
             }
+            if update.actual_network_fee.is_some() {
+                row.actual_network_fee = update.actual_network_fee;
+            }
             Ok(())
         }
     }
@@ -394,6 +457,7 @@ pub(crate) mod fake {
             user: UserId::new(),
             amount: Money::from_minor(asset, amount),
             fee: Money::from_minor(asset, fee),
+            actual_network_fee: None,
             destination: "GDESTINATION".to_owned(),
             hold_reference: format!("withdrawal-{}", Uuid::new_v4()),
             tx_hash: None,
@@ -458,6 +522,7 @@ mod tests {
         let update = StatusUpdate {
             tx_hash: Some("aa".to_owned()),
             confirmed_ledger: None,
+            actual_network_fee: None,
         };
         store
             .transition(id, BroadcastAccepted, update.clone())
@@ -468,6 +533,43 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(store.snapshot(id).status, BroadcastAccepted);
+    }
+
+    #[tokio::test]
+    async fn a_recorded_actual_fee_is_never_overwritten() {
+        let withdrawal = pending(Asset::Btc, 100_000, 500);
+        let id = withdrawal.id;
+        let store = FakeWithdrawalStore::with(withdrawal);
+        store
+            .transition(
+                id,
+                BroadcastAccepted,
+                StatusUpdate {
+                    tx_hash: Some("aa".to_owned()),
+                    confirmed_ledger: None,
+                    actual_network_fee: Some(Money::from_minor(Asset::Btc, 452)),
+                },
+            )
+            .await
+            .unwrap();
+
+        let error = store
+            .transition(
+                id,
+                Confirmed,
+                StatusUpdate {
+                    tx_hash: None,
+                    confirmed_ledger: None,
+                    actual_network_fee: Some(Money::from_minor(Asset::Btc, 453)),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, WithdrawalError::FeeConflict { .. }));
+        assert_eq!(
+            store.snapshot(id).actual_network_fee,
+            Some(Money::from_minor(Asset::Btc, 452))
+        );
     }
 
     #[tokio::test]
@@ -482,6 +584,7 @@ mod tests {
                 StatusUpdate {
                     tx_hash: Some("aa".to_owned()),
                     confirmed_ledger: None,
+            actual_network_fee: None,
                 },
             )
             .await
@@ -494,6 +597,7 @@ mod tests {
                 StatusUpdate {
                     tx_hash: Some("bb".to_owned()),
                     confirmed_ledger: None,
+            actual_network_fee: None,
                 },
             )
             .await
@@ -568,6 +672,7 @@ mod tests {
         let accepted = StatusUpdate {
             tx_hash: Some(hash.clone()),
             confirmed_ledger: None,
+            actual_network_fee: Some(Money::from_minor(Asset::Usdc, 97)),
         };
         store
             .transition(id, BroadcastAccepted, accepted.clone())
@@ -582,6 +687,10 @@ mod tests {
         let after = store.get(id).await.unwrap();
         assert_eq!(after.status, BroadcastAccepted);
         assert_eq!(after.tx_hash, Some(hash.clone()));
+        assert_eq!(
+            after.actual_network_fee,
+            Some(Money::from_minor(Asset::Usdc, 97))
+        );
 
         // A different hash is refused and the original kept.
         let conflict = store
@@ -591,6 +700,7 @@ mod tests {
                 StatusUpdate {
                     tx_hash: Some("ff".repeat(32)),
                     confirmed_ledger: Some(7),
+                    actual_network_fee: None,
                 },
             )
             .await;
@@ -606,6 +716,7 @@ mod tests {
                 StatusUpdate {
                     tx_hash: None,
                     confirmed_ledger: Some(7),
+                    actual_network_fee: None,
                 },
             )
             .await
