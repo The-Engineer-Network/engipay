@@ -5,7 +5,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use crate::{bitcoin::BitcoinEsploraClient, evm::BaseClient, metrics, stellar::StellarClient};
 
-const DEFAULT_INTERVAL: Duration = Duration::from_secs(60);
+pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(60);
 
 pub struct BalanceMonitorWorker {
     pool: PgPool,
@@ -42,8 +42,8 @@ impl BalanceMonitorWorker {
         }
     }
 
-    pub async fn run(&self, shutdown: CancellationToken) {
-        let mut ticker = tokio::time::interval(DEFAULT_INTERVAL);
+    pub async fn run(&self, interval: Duration, shutdown: CancellationToken) {
+        let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
