@@ -135,11 +135,52 @@ export interface Balance {
   amount: string
 }
 
-export interface WithdrawalRequest {
-  user_id: string
+// ── Withdrawals (#800) ───────────────────────────────────────────────────────
+
+/** Terminal statuses — once reached the status page stops polling. */
+export const WITHDRAWAL_FINAL_STATUSES = [
+  "completed",
+  "failed",
+] as const
+
+export type WithdrawalFinalStatus = (typeof WITHDRAWAL_FINAL_STATUSES)[number]
+
+/** Every withdrawal status the EngiPay API and chain worker can return. */
+export type WithdrawalStatus =
+  | "pending_broadcast"
+  | "cooling_off"
+  | "broadcasting"
+  | "broadcast_accepted"
+  | "confirmed"
+  | "pending_manual_review"
+  | WithdrawalFinalStatus
+
+export interface CreateWithdrawalRequest {
   amount: number
   estimated_network_fee: number
   destination: string
+  /** Asset to withdraw, e.g. `USDC`, `XLM`, `ETH`, `BTC`. */
+  asset: string
+  /** Chain the withdrawal is sent on, e.g. `stellar`, `base`, `bitcoin`. */
+  chain: string
+}
+
+export type WithdrawalRequest = CreateWithdrawalRequest
+
+export interface WithdrawalReceiptPayload {
+  receipt_id: string
+  receipt_type: string
+  ledger_transaction_id: string
+  amount_minor: string
+  asset: string
+  timestamp: string
+  key_id: string
+  metadata?: Record<string, string>
+}
+
+export interface SignedWithdrawalReceipt {
+  receipt: WithdrawalReceiptPayload
+  signature: string
 }
 
 export interface WithdrawalResponse {
@@ -147,7 +188,61 @@ export interface WithdrawalResponse {
   user_id: string
   amount: number
   estimated_network_fee: number
-  status: string
+  status: WithdrawalStatus
+  receipt: SignedWithdrawalReceipt
+}
+
+export interface Withdrawal {
+  id: string
+  /** Amount in the asset's smallest unit (e.g. stroops, wei, satoshis). */
+  amount: number
+  estimated_network_fee: number
+  /** Destination on-chain address. */
+  destination: string
+  status: WithdrawalStatus
+  /**
+   * ISO-8601 timestamp until which funds are held for new-address cooling-off.
+   * Present only when status is "cooling_off".
+   */
+  cooling_off_until?: string | null
+  /** On-chain transaction hash, available once accepted by the network. */
+  tx_hash?: string | null
+}
+
+function generateIdempotencyKey(): string {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return globalThis.crypto.randomUUID()
+  }
+  return `${Date.now()}-${Math.random().toString(36).slice(2)}`
+}
+
+/**
+ * POST /v1/withdrawals — request an on-chain withdrawal.
+ * Sends an `Idempotency-Key` header so retries do not create duplicate withdrawals.
+ */
+export async function createWithdrawal(
+  request: CreateWithdrawalRequest,
+  idempotencyKey?: string
+): Promise<WithdrawalResponse> {
+  const key = idempotencyKey?.trim() || generateIdempotencyKey()
+  const result = await apiRequest<WithdrawalResponse>("/v1/withdrawals", {
+    method: "POST",
+    headers: {
+      "Idempotency-Key": key,
+    },
+    body: JSON.stringify(request),
+  })
+  if (!result) throw new Error("API did not return a withdrawal.")
+  return result
+}
+
+/** GET /v1/withdrawals/:id — fetch a single withdrawal. */
+export async function getWithdrawal(id: string): Promise<Withdrawal> {
+  const result = await apiRequest<Withdrawal>(
+    `/v1/withdrawals/${encodeURIComponent(id)}`
+  )
+  if (!result) throw new Error("API did not return a withdrawal.")
+  return result
 }
 
 export interface TransferRequest {
