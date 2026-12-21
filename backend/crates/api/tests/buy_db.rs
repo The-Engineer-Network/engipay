@@ -113,6 +113,21 @@ async fn a_quote_becomes_one_order_and_cannot_be_reused() {
     // that is 3.3 USDC.
     assert_eq!(body["receive"], "3.3000000");
     assert_eq!(body["fee_kobo"], "5000");
+
+    let (currency, rate_numerator, rate_denominator, sources, observations):
+        (String, String, String, Vec<String>, serde_json::Value) = sqlx::query_as(
+            "SELECT currency, fiat_rate_numerator::text, fiat_rate_denominator::text, price_sources, rate_observations FROM buy_quotes WHERE id = $1",
+        )
+        .bind(body["id"].as_str().unwrap().parse::<Uuid>().unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(currency, "NGN");
+    assert_eq!(rate_numerator, "1500");
+    assert_eq!(rate_denominator, "1");
+    assert_eq!(sources.len(), 2);
+    assert_eq!(observations.as_array().unwrap().len(), 2);
+    assert!(observations[0]["fetched_at_unix"].as_i64().is_some());
     let quote_id = body["id"].as_str().unwrap().to_string();
 
     let (status, order) = post(
