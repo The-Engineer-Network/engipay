@@ -37,7 +37,10 @@ pub fn price(fiat_minor: i128, terms: Terms, asset_decimals: u32) -> Option<Pric
     let fee_minor = fiat_minor.checked_mul(i128::from(terms.fee_bps))? / 10_000;
     let net_minor = fiat_minor - fee_minor;
     let scale = 10_i128.checked_pow(asset_decimals)?;
-    let receive_minor = net_minor.checked_mul(scale)?.checked_mul(RATE_SCALE)? / terms.fiat_minor_per_unit;
+    let receive_minor = net_minor
+        .checked_mul(scale)?
+        .checked_mul(RATE_SCALE)?
+        / terms.fiat_minor_per_unit;
     if receive_minor <= 0 {
         return None;
     }
