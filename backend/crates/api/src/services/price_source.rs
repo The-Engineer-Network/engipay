@@ -624,15 +624,26 @@ impl FiatRateSource {
             return Err(if saw_stale { FiatRateError::StalePrice } else { FiatRateError::InsufficientSources });
         }
 
-        usable.sort_by(|left, right| {
-            match (
-                left.rate_numerator.checked_mul(right.rate_denominator),
-                right.rate_numerator.checked_mul(left.rate_denominator),
-            ) {
-                (Some(left), Some(right)) => left.cmp(&right),
-                _ => std::cmp::Ordering::Equal,
+        // Use checked cross multiplication so extreme provider values fail
+        // closed instead of making the ordering comparator silently lie.
+        for index in 1..usable.len() {
+            let mut position = index;
+            while position > 0 {
+                let left = &usable[position - 1];
+                let right = &usable[position];
+                let left_scaled = left.rate_numerator
+                    .checked_mul(right.rate_denominator)
+                    .ok_or(FiatRateError::ArithmeticOverflow)?;
+                let right_scaled = right.rate_numerator
+                    .checked_mul(left.rate_denominator)
+                    .ok_or(FiatRateError::ArithmeticOverflow)?;
+                if left_scaled <= right_scaled {
+                    break;
+                }
+                usable.swap(position - 1, position);
+                position -= 1;
             }
-        });
+        }
 
         let middle = usable.len() / 2;
         let (median_numerator, median_denominator) = if usable.len() % 2 == 1 {
