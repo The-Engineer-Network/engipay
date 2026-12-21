@@ -8,6 +8,7 @@ use engipay_api::notifications::{
     SmtpEmailSender,
 };
 use engipay_api::services::destination_screen::StaticBlockList;
+use engipay_api::services::price_source::FiatRateSource;
 use engipay_api::{AppState, config::Config, router};
 use sqlx::postgres::PgPoolOptions;
 use tracing::{info, warn};
@@ -204,6 +205,16 @@ async fn run_server(config: Config) -> anyhow::Result<()> {
 
     let mut state = AppState::with_fakes(database, config.clone(), RateLimiter::new());
     state.replica_database = replica_database;
+
+    if config.production_mode {
+        state.fiat_rate_source = Arc::new(FiatRateSource::http_default(
+            std::time::Duration::from_secs(config.fiat_rate_max_age_seconds),
+            config.fiat_rate_max_deviation_bps,
+        )?);
+        state
+            .fake_provider_names
+            .retain(|name| *name != "fiat_rate_source (FakeFiatRateSource)");
+    }
 
     if config.production_mode && !state.fake_provider_names.is_empty() {
         let fakes = state.fake_provider_names.join(", ");
