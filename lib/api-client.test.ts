@@ -211,7 +211,7 @@ describe("executeConversion without a session", () => {
       return
     }
     await assert.rejects(
-      () => convertClient.executeConversion!({ from_asset: "USDC", to_asset: "EURC", amount: "10" }),
+      () => apiClient.executeConversion({ quote_id: "00000000-0000-0000-0000-000000000001" }),
       (err: unknown) => {
         assert.ok(err instanceof api.ApiRequestError, `expected ApiRequestError, got ${String(err)}`)
         assert.equal(err.status, 401)
