@@ -1,6 +1,5 @@
 //! Scheduled hot-wallet balance monitoring.
 use std::{collections::{HashMap, HashSet}, time::Duration};
-use engipay_core::Asset;
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -88,7 +87,7 @@ impl BalanceMonitorWorker {
             let floor = *self.floors.get(&(chain.clone(), asset.clone())).unwrap_or(&0);
             let exposure = *queued.get(&(chain.clone(), asset.clone())).unwrap_or(&0);
             metrics::set_hot_wallet_balance(&chain, &asset, balance);
-            let low = balance < floor || balance < exposure;
+            let low = is_low_balance(balance, floor, exposure);
             let key = (chain.clone(), asset.clone());
             let mut alerted = self.alerted.lock().await;
             if low && alerted.insert(key.clone()) {
@@ -117,17 +116,31 @@ impl BalanceMonitorWorker {
     }
 }
 
+fn is_low_balance(balance: i128, floor: i128, queued_exposure: i128) -> bool {
+    balance < floor || balance < queued_exposure
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn low_balance_is_triggered_by_floor_or_queued_exposure() {
+        assert!(is_low_balance(99, 100, 50));
+        assert!(is_low_balance(99, 50, 100));
+        assert!(!is_low_balance(100, 100, 100));
+    }
+
     #[tokio::test]
     async fn low_balance_alert_state_is_deduplicated_until_recovery() {
         let alerted = tokio::sync::Mutex::new(HashSet::new());
         let key = ("stellar".to_owned(), "USDC".to_owned());
         let mut state = alerted.lock().await;
-        assert!(state.insert(key.clone()));
-        assert!(!state.insert(key.clone()));
-        state.remove(&key);
-        assert!(state.insert(key));
+        // The first low-balance transition emits an alert; repeated checks do not.
+        assert!(is_low_balance(99, 100, 50) && state.insert(key.clone()));
+        assert!(!(is_low_balance(99, 100, 50) && state.insert(key.clone())));
+        // A healthy balance clears the latch so a later breach alerts again.
+        if !is_low_balance(100, 100, 50) { state.remove(&key); }
+        assert!(is_low_balance(99, 100, 50) && state.insert(key));
     }
 }
