@@ -341,19 +341,44 @@ async fn watch() -> anyhow::Result<()> {
     if let Some(ref monitor_pool) = pool {
         let monitor_base = match (env::var("BASE_RPC_URL"), env::var("BASE_CUSTODY_ADDRESS")) {
             (Ok(rpc), Ok(addresses)) => {
-                let addresses: Vec<String> = addresses.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect();
-                engipay_chain::evm::BaseClient::new(engipay_chain::evm::BaseNetwork::Base, rpc, &addresses).ok()
+                let addresses: Vec<String> = addresses
+                    .split(',')
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                engipay_chain::evm::BaseClient::new(
+                    engipay_chain::evm::BaseNetwork::Base,
+                    rpc,
+                    &addresses,
+                )
+                .ok()
             }
             _ => None,
         };
-        let monitor_bitcoin = match (env::var("BITCOIN_ESPLORA_URL"), env::var("BITCOIN_CUSTODY_ADDRESS")) {
+        let monitor_bitcoin = match (
+            env::var("BITCOIN_ESPLORA_URL"),
+            env::var("BITCOIN_CUSTODY_ADDRESS"),
+        ) {
             (Ok(url), Ok(addresses)) => {
-                let addresses: Vec<String> = addresses.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect();
-                Some(engipay_chain::bitcoin::BitcoinEsploraClient::new(url, engipay_chain::bitcoin::UtxoWatcher::new(), addresses))
+                let addresses: Vec<String> = addresses
+                    .split(',')
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                Some(engipay_chain::bitcoin::BitcoinEsploraClient::new(
+                    url,
+                    engipay_chain::bitcoin::UtxoWatcher::new(),
+                    addresses,
+                ))
             }
             _ => None,
         };
-        let worker = BalanceMonitorWorker::new(monitor_pool.clone(), stellar.clone(), monitor_base, monitor_bitcoin);
+        let worker = BalanceMonitorWorker::new(
+            monitor_pool.clone(),
+            stellar.clone(),
+            monitor_base,
+            monitor_bitcoin,
+        );
         let token = shutdown.clone();
         tokio::spawn(async move {
             let interval = env::var("HOT_WALLET_MONITOR_INTERVAL_SECONDS")
