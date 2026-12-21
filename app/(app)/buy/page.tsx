@@ -23,17 +23,29 @@ import {
   type BuyOrder,
   type BuyQuote,
   expiryLabel,
-  formatNaira,
   formatRate,
   isQuoteLive,
   secondsLeft,
 } from "@/lib/buy"
+import { formatFiat } from "@/lib/currency"
+import { useUserCountry } from "@/lib/useUserCountry"
 import { NairaAnchorRamp } from "@/components/naira/NairaAnchorRamp"
 import { Landmark, Zap } from "lucide-react"
 import { cn } from "@/lib/utils"
 
-/** Quick amounts, in Naira. */
-const PRESETS = ["5000", "10000", "50000", "100000"]
+/** Quick amounts, per currency. */
+const PRESETS: Record<string, string[]> = {
+  NGN: ["5000", "10000", "50000", "100000"],
+  GHS: ["50", "100", "500", "1000"],
+  KES: ["500", "1000", "5000", "10000"],
+}
+
+/** Payment instructions shown for each supported currency. */
+const PAYMENT_INSTRUCTIONS: Record<string, string> = {
+  NGN: "Pay from your Nigerian bank account or card.",
+  GHS: "Pay with Mobile Money or your Ghanaian bank account.",
+  KES: "Pay with M-Pesa or your Kenyan bank account.",
+}
 
 /** Wait this long after the last keystroke before asking for a quote. */
 const DEBOUNCE_MS = 400
@@ -62,8 +74,10 @@ function describeError(error: unknown): string {
 }
 
 export default function BuyPage() {
+  const { country, currency } = useUserCountry()
+  const anchorAvailable = currency === "NGN"
   const [method, setMethod] = useState<"anchor" | "order">("anchor")
-  const [naira, setNaira] = useState("")
+  const [amount, setAmount] = useState("")
   const [asset, setAsset] = useState(DISPLAY_ASSETS[1]?.symbol ?? "USDC")
   // Ticks once a second so the expiry countdown and lapse check stay current.
   const [now, setNow] = useState(() => Date.now())
@@ -73,18 +87,28 @@ export default function BuyPage() {
     return () => clearInterval(timer)
   }, [])
 
-  const debouncedNaira = useDebounced(naira, DEBOUNCE_MS)
-  const amountValid = naira === "" || isPositiveAmount(naira)
-  const wantsQuote = debouncedNaira !== "" && isPositiveAmount(debouncedNaira)
+  // The Naira anchor ramp is only available in Nigeria.
+  useEffect(() => {
+    if (!anchorAvailable && method === "anchor") setMethod("order")
+  }, [anchorAvailable, method])
+
+  const debouncedAmount = useDebounced(amount, DEBOUNCE_MS)
+  const amountValid = amount === "" || isPositiveAmount(amount)
+  const wantsQuote = debouncedAmount !== "" && isPositiveAmount(debouncedAmount)
 
   // A quote is a snapshot of the price at one moment. It is only refetched when
-  // the amount or asset changes, or when it lapses (below).
+  // the amount, asset or currency changes, or when it lapses (below).
   const quote = useQuery({
-    queryKey: ["buy-quote", debouncedNaira, asset],
+    queryKey: ["buy-quote", debouncedAmount, asset, currency],
     queryFn: async () =>
       (await apiRequest<BuyQuote>("/v1/buy/quotes", {
         method: "POST",
-        body: JSON.stringify({ naira_amount: debouncedNaira, asset }),
+        body: JSON.stringify({
+          naira_amount: debouncedAmount,
+          amount: debouncedAmount,
+          currency,
+          asset,
+        }),
       })) as BuyQuote,
     enabled: wantsQuote,
     retry: false,
@@ -136,26 +160,30 @@ export default function BuyPage() {
   return (
     <div className="mx-auto max-w-lg space-y-6">
       <PageHeader
-        title="Buy with Naira"
-        description="Pay from your Nigerian bank account or card, and receive crypto."
+        title={`Buy with ${currency}`}
+        description={
+          PAYMENT_INSTRUCTIONS[currency] ?? "Pay with your local payment method and receive crypto."
+        }
       />
 
       {/* Method Switcher */}
       <div className="flex items-center justify-center">
         <div className="inline-flex rounded-full border border-border bg-card/60 p-1 shadow-sm backdrop-blur">
-          <button
-            type="button"
-            onClick={() => setMethod("anchor")}
-            className={cn(
-              "flex items-center gap-2 rounded-full px-4 py-1.5 text-xs font-medium transition-colors",
-              method === "anchor"
-                ? "bg-primary text-primary-foreground shadow"
-                : "text-muted-foreground hover:text-foreground"
-            )}
-          >
-            <Landmark className="h-3.5 w-3.5" />
-            Stellar Anchor (SEP-24)
-          </button>
+          {anchorAvailable && (
+            <button
+              type="button"
+              onClick={() => setMethod("anchor")}
+              className={cn(
+                "flex items-center gap-2 rounded-full px-4 py-1.5 text-xs font-medium transition-colors",
+                method === "anchor"
+                  ? "bg-primary text-primary-foreground shadow"
+                  : "text-muted-foreground hover:text-foreground"
+              )}
+            >
+              <Landmark className="h-3.5 w-3.5" />
+              Stellar Anchor (SEP-24)
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setMethod("order")}
@@ -172,23 +200,30 @@ export default function BuyPage() {
         </div>
       </div>
 
-      {method === "anchor" ? (
+      {!anchorAvailable && (
+        <p className="text-center text-xs text-muted-foreground">
+          The Stellar Anchor ramp is only available in Nigeria. Use a direct quote to buy with{" "}
+          {currency}.
+        </p>
+      )}
+
+      {method === "anchor" && anchorAvailable ? (
         <NairaAnchorRamp defaultTab="deposit" />
       ) : (
         <Card>
           <CardContent className="space-y-4 p-6">
             <div className="space-y-2">
-              <Label htmlFor="buy-naira">You pay</Label>
+              <Label htmlFor="buy-amount">You pay</Label>
               <div className="relative">
                 <span className="pointer-events-none absolute left-0 top-1/2 -translate-y-1/2 text-3xl font-semibold text-muted-foreground">
-                  ₦
+                  {formatFiat(0, currency).replace(/[\d.,\s]/g, "")}
                 </span>
                 <AmountInput
-                  id="buy-naira"
+                  id="buy-amount"
                   placeholder="0"
-                  value={naira}
+                  value={amount}
                   onValueChange={(value) => {
-                    setNaira(value)
+                    setAmount(value)
                     createOrder.reset()
                   }}
                   decimals={2}
@@ -200,18 +235,18 @@ export default function BuyPage() {
                 <p className="text-xs text-destructive">Enter an amount greater than zero.</p>
               )}
               <div className="flex flex-wrap gap-2 pt-1">
-                {PRESETS.map((preset) => (
+                {(PRESETS[currency] ?? PRESETS.NGN).map((preset) => (
                   <Button
                     key={preset}
                     type="button"
                     variant="outline"
                     size="sm"
                     onClick={() => {
-                      setNaira(preset)
+                      setAmount(preset)
                       createOrder.reset()
                     }}
                   >
-                    {preset}
+                    {formatFiat(Number(preset), currency)}
                   </Button>
                 ))}
               </div>
@@ -248,7 +283,9 @@ export default function BuyPage() {
               </div>
               <div className="flex justify-between gap-4">
                 <dt className="text-muted-foreground">Fee</dt>
-                <dd className="text-muted-foreground">{liveQuote ? formatNaira(liveQuote.fee_kobo) : "—"}</dd>
+                <dd className="text-muted-foreground">
+                  {liveQuote ? formatFiat(liveQuote.fee_kobo / 100, currency) : "—"}
+                </dd>
               </div>
               <div className="flex justify-between gap-4 border-t border-border pt-2 font-medium">
                 <dt>You receive</dt>
@@ -320,8 +357,8 @@ export default function BuyPage() {
             )}
 
             <PendingServiceNote>
-              Orders wait for a licensed Naira partner. Until one is connected, no payment is taken
-              and no payment instructions are issued.
+              Orders wait for a licensed {currency} partner. Until one is connected, no payment is
+              taken and no payment instructions are issued.
             </PendingServiceNote>
           </CardContent>
         </Card>
