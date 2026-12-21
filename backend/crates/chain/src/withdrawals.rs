@@ -353,7 +353,7 @@ impl WithdrawalStore for PgWithdrawalStore {
                  actual_network_fee = COALESCE($5::numeric, actual_network_fee), \
                  updated_at = now() \
              WHERE id = $1 \
-               AND status = ANY($7) \
+               AND (status = ANY($7) OR status = $2) \
                AND ($3::text IS NULL OR tx_hash IS NULL OR tx_hash = $3) \
                AND ($5::numeric IS NULL OR (asset = $6 AND \
                     (actual_network_fee IS NULL OR actual_network_fee = $5::numeric)))",
@@ -462,7 +462,6 @@ pub(crate) mod fake {
             hold_reference: format!("withdrawal-{}", Uuid::new_v4()),
             tx_hash: None,
             confirmed_ledger: None,
-            actual_network_fee: None,
             status: WithdrawalStatus::PendingBroadcast,
         }
     }
