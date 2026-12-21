@@ -9,6 +9,7 @@ pub mod db_router;
 pub mod error;
 pub mod metrics;
 pub mod middleware;
+pub mod notifications;
 mod routes;
 pub mod services;
 

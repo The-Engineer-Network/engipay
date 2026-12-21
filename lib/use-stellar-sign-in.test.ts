@@ -43,7 +43,7 @@ describe("useStellarSignIn", () => {
   it("sets loading while signing and stores the returned session", async () => {
     const challenge = deferred<Response>()
     env = installHookEnv(null, (call) =>
-      call.url.endsWith("/v1/auth/stellar/challenge")
+      call.url.includes("/v1/auth/stellar/challenge")
         ? challenge.promise
         : jsonResponse({ token: "session-token", user_id: "user-123" })
     )
@@ -104,7 +104,7 @@ describe("useStellarSignIn", () => {
   it("does not update signing state after unmounting during a request", async () => {
     const challenge = deferred<Response>()
     env = installHookEnv(null, (call) =>
-      call.url.endsWith("/v1/auth/stellar/challenge")
+      call.url.includes("/v1/auth/stellar/challenge")
         ? challenge.promise
         : jsonResponse({ token: "session-token", user_id: "user-123" })
     )
@@ -125,4 +125,55 @@ describe("useStellarSignIn", () => {
 
     assert.equal(view.current.isSigning, true)
   })
+
+  it("stops after a rejected wallet signature without verifying or storing a session", async () => {
+    env = installHookEnv(null, () =>
+      jsonResponse({
+        transaction: "challenge-xdr",
+        network_passphrase: "Test SDF Network ; September 2015",
+      })
+    )
+
+    const view = renderHook(() => useStellarSignIn())
+    await assert.rejects(
+      view.current.signIn(ADDRESS, async () => {
+        throw new Error("User rejected the request")
+      }),
+      /User rejected the request/
+    )
+
+    assert.equal(env.calls.length, 1)
+    assert.equal(localStorage.getItem("engipay-token"), null)
+    view.unmount()
+  })
+
+  for (const message of [
+    "client signature is missing or invalid",
+    "challenge transaction is invalid or expired",
+  ]) {
+    it(`propagates a 401 from verify: ${message}`, async () => {
+      env = installHookEnv(null, (call) =>
+        call.url.includes("/v1/auth/stellar/challenge")
+          ? jsonResponse({
+              transaction: "challenge-xdr",
+              network_passphrase: "Test SDF Network ; September 2015",
+            })
+          : jsonResponse({ error: { code: "unauthorized", message } }, 401)
+      )
+
+      const view = renderHook(() => useStellarSignIn())
+      await assert.rejects(
+        view.current.signIn(ADDRESS, async () => "signed-xdr"),
+        (error: unknown) => {
+          assert.equal(error instanceof Error, true)
+          assert.equal((error as { status: number }).status, 401)
+          assert.equal((error as { code: string }).code, "unauthorized")
+          assert.equal((error as Error).message, message)
+          return true
+        }
+      )
+      assert.equal(localStorage.getItem("engipay-token"), null)
+      view.unmount()
+    })
+  }
 })

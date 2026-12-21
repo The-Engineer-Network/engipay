@@ -17,7 +17,35 @@ EngiPay does four things: Naira on and off ramps, scan to pay and receive, walle
 
 Out of scope: lending, staking, yield, trading features, NFTs, and new chains. [PLAN.md](PLAN.md) explains why and is the source of truth.
 
+## Web app contributor guide
+
+Before working on the web app, read [docs/web.md](docs/web.md). It covers the folder structure, the rule that all API calls go through `lib/api.ts`, how to add a new endpoint end to end, how to resolve merge conflicts in shared files without dropping exports, and how to write hook and E2E tests.
+
 ## Setting up
+
+### Dev container (recommended)
+
+The fastest way to get a working environment is the dev container in `.devcontainer/`. It pins the Rust and Node toolchains, installs `sqlx-cli` and the Playwright browsers, and starts a Postgres service, so you do not have to install any of them yourself.
+
+- **GitHub Codespaces:** on the repository page, click **Code → Codespaces → Create codespace on main**. The container builds, runs the database migrations, and installs dependencies automatically.
+- **Local dev container:** install [Docker](https://docs.docker.com/get-docker/) and the [Dev Containers extension](https://marketplace.visualstudio.com/items?itemName=ms-vscode-remote.remote-containers) for VS Code, then run **Dev Containers: Reopen in Container** from the command palette.
+
+Once the container is ready, the checks in [DEVELOPMENT.md](DEVELOPMENT.md) run inside it:
+
+```bash
+# Web app
+npm run typecheck
+npm test
+npm run build
+
+# Backend (Postgres is already running in the container)
+cd backend
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+The database connection string is provided through the `DATABASE_URL` environment variable. If you need to re-run migrations, use `sqlx migrate run` from `backend/`.
 
 ### Web app
 

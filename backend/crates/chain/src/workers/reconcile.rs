@@ -211,6 +211,25 @@ impl ReconcileWorker {
                     alert            = "custody_reconciliation_shortfall",
                     "RECONCILIATION: custody balance is below ledger liabilities — shortfall requires immediate review"
                 );
+                if let Ok(url) = std::env::var("RECONCILIATION_WEBHOOK_URL") {
+                    if !url.trim().is_empty() {
+                        let payload = serde_json::json!({
+                            "alert": "custody_reconciliation_shortfall",
+                            "asset": report.asset.symbol(),
+                            "ledger_liability_minor": report.ledger_liability.to_string(),
+                            "custody_balance_minor": report.custody_balance.to_string(),
+                            "discrepancy_minor": report.discrepancy.to_string()
+                        });
+                        match reqwest::Client::new().post(url).json(&payload).send().await {
+                            Ok(response) if response.status().is_success() => {}
+                            Ok(response) => warn!(
+                                status = %response.status(),
+                                "reconciliation webhook returned an error status"
+                            ),
+                            Err(error) => warn!(%error, "could not deliver reconciliation webhook"),
+                        }
+                    }
+                }
             } else if report.discrepancy > self.surplus_tolerance {
                 warn!(
                     %asset,

@@ -80,6 +80,20 @@ pub enum DomainEvent {
         fee: i128,
         reference: String,
     },
+    /// A withdrawal completed and its hold was settled.
+    WithdrawalSettled {
+        user_id: UserId,
+        asset: Asset,
+        amount: i128,
+        reference: String,
+    },
+    /// A withdrawal failed and its hold was returned to the user.
+    WithdrawalFailed {
+        user_id: UserId,
+        asset: Asset,
+        amount: i128,
+        reference: String,
+    },
 }
 
 impl DomainEvent {
@@ -91,6 +105,8 @@ impl DomainEvent {
             DomainEvent::HoldCreated { .. } => "hold_created",
             DomainEvent::HoldReleased { .. } => "hold_released",
             DomainEvent::HoldSettled { .. } => "hold_settled",
+            DomainEvent::WithdrawalSettled { .. } => "withdrawal_settled",
+            DomainEvent::WithdrawalFailed { .. } => "withdrawal_failed",
         }
     }
 

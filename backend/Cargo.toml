@@ -14,6 +14,7 @@ publish = false
 [workspace.dependencies]
 engipay-core = { path = "crates/core" }
 engipay-ledger = { path = "crates/ledger" }
+engipay-chain = { path = "crates/chain" }
 
 anyhow = "1"
 axum = "0.8"
@@ -27,6 +28,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 tower = { version = "0.5", features = ["util"] }
 hex = "0.4"
 jsonwebtoken = "9"
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls"] }
 k256 = { version = "0.13", features = ["ecdsa"] }
 lru = "0.12"
 rand = "0.8"

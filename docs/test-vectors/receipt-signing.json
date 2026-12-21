@@ -1,0 +1,57 @@
+{
+  "key_id": "receipt-test-key-1",
+  "signing_key_seed_base64": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+  "public_key_base64": "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w=",
+  "vectors": [
+    {
+      "name": "transfer without optional metadata",
+      "receipt": {
+        "receipt_id": "rcpt_basic_001",
+        "receipt_type": "transfer",
+        "ledger_transaction_id": "txn_1001",
+        "amount_minor": "1234500",
+        "asset": "USD",
+        "timestamp": "2026-01-02T03:04:05Z",
+        "key_id": "receipt-test-key-1"
+      },
+      "canonical_json": "{\"receipt_id\":\"rcpt_basic_001\",\"receipt_type\":\"transfer\",\"ledger_transaction_id\":\"txn_1001\",\"amount_minor\":\"1234500\",\"asset\":\"USD\",\"timestamp\":\"2026-01-02T03:04:05Z\",\"key_id\":\"receipt-test-key-1\",\"metadata\":[]}",
+      "signature_base64": "G/xxthPk0TsJz05Th9z5oNDA1UnbBSPMJODXHJHYjNrgZxwrzCI1ynlhZbfYMYTbmVk+jW3KDJCEntO+CmuFCA=="
+    },
+    {
+      "name": "unicode withdrawal and i128 max amount",
+      "receipt": {
+        "receipt_id": "rcpt_unicode_002",
+        "receipt_type": "withdrawal",
+        "ledger_transaction_id": "txn_東京_002",
+        "amount_minor": "170141183460469231731687303715884105727",
+        "asset": "NGN",
+        "timestamp": "2026-02-03T04:05:06.789Z",
+        "key_id": "receipt-test-key-1",
+        "metadata": {
+          "memo": "Paiement pour café\n東京 ☕ 🚀",
+          "recipient": "Zoë O’Connell"
+        }
+      },
+      "canonical_json": "{\"receipt_id\":\"rcpt_unicode_002\",\"receipt_type\":\"withdrawal\",\"ledger_transaction_id\":\"txn_東京_002\",\"amount_minor\":\"170141183460469231731687303715884105727\",\"asset\":\"NGN\",\"timestamp\":\"2026-02-03T04:05:06.789Z\",\"key_id\":\"receipt-test-key-1\",\"metadata\":[[\"memo\",\"Paiement pour café\\n東京 ☕ 🚀\"],[\"recipient\",\"Zoë O’Connell\"]]}",
+      "signature_base64": "WteNnGZ+N47RzKT3mLGuUQNEu26CJ4tZuA3ZF4IGoPmehZazxdfFaprFKrvcCfk6BYWmhRe9dIjW1fSXhHP4CA=="
+    },
+    {
+      "name": "order with reverse-sorted metadata",
+      "receipt": {
+        "receipt_id": "rcpt_order_003",
+        "receipt_type": "order",
+        "ledger_transaction_id": "txn_1003",
+        "amount_minor": "999999999999999999999999",
+        "asset": "USDC",
+        "timestamp": "2026-03-04T05:06:07Z",
+        "key_id": "receipt-test-key-1",
+        "metadata": {
+          "z_reference": "last",
+          "a_reference": "first"
+        }
+      },
+      "canonical_json": "{\"receipt_id\":\"rcpt_order_003\",\"receipt_type\":\"order\",\"ledger_transaction_id\":\"txn_1003\",\"amount_minor\":\"999999999999999999999999\",\"asset\":\"USDC\",\"timestamp\":\"2026-03-04T05:06:07Z\",\"key_id\":\"receipt-test-key-1\",\"metadata\":[[\"a_reference\",\"first\"],[\"z_reference\",\"last\"]]}",
+      "signature_base64": "dA1SVvvOwr9xUq1y7WSE4j9HNppUsZ/UTS2fqgLuNQsUsyEDUAZ/mWOq+lDs/g3NVHGVbDtrUmGpnwHLD5QVBA=="
+    }
+  ]
+}
