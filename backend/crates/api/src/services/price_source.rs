@@ -476,12 +476,14 @@ impl FiatProviderEndpoint {
                 {
                     return Err(FiatRateError::InvalidResponse);
                 }
-                let value = body.get("rates")
+                let value = body
+                    .get("rates")
                     .and_then(|rates| rates.get(currency.code()))
                     .ok_or(FiatRateError::InvalidResponse)?;
                 let (numerator, denominator) =
                     fiat_rate_decimal_ratio(value).ok_or(FiatRateError::InvalidResponse)?;
-                let observed = body.get("time_last_update_unix")
+                let observed = body
+                    .get("time_last_update_unix")
                     .and_then(serde_json::Value::as_i64)
                     .ok_or(FiatRateError::InvalidResponse)?;
                 (numerator, denominator, observed)
@@ -494,7 +496,8 @@ impl FiatProviderEndpoint {
                     .ok_or(FiatRateError::InvalidResponse)?;
                 let (numerator, denominator) =
                     fiat_rate_decimal_ratio(value).ok_or(FiatRateError::InvalidResponse)?;
-                let date = body.get("date")
+                let date = body
+                    .get("date")
                     .and_then(serde_json::Value::as_str)
                     .ok_or(FiatRateError::InvalidResponse)?;
                 let observed = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
@@ -570,7 +573,9 @@ impl FiatRateSource {
     pub async fn quote(&self, currency: FiatCurrency) -> Result<FiatRateQuote, FiatRateError> {
         if let Some(rates) = &self.fake_rates {
             let now = fiat_unix_now()?;
-            let (numerator, denominator) = *rates.get(&currency).ok_or(FiatRateError::InvalidResponse)?;
+            let (numerator, denominator) = *rates
+                .get(&currency)
+                .ok_or(FiatRateError::InvalidResponse)?;
             let observations = vec![
                 FiatRateObservation {
                     source_id: "fake-provider-one".to_owned(),
@@ -587,7 +592,13 @@ impl FiatRateSource {
                     fetched_at_unix: now,
                 },
             ];
-            return Self::aggregate_observations(currency, observations, now, self.max_age, self.max_deviation_bps);
+            return Self::aggregate_observations(
+                currency,
+                observations,
+                now,
+                self.max_age,
+                self.max_deviation_bps,
+            );
         }
 
         let results = futures_util::future::join_all(
@@ -595,7 +606,13 @@ impl FiatRateSource {
         ).await;
         let observations = results.into_iter().filter_map(Result::ok).collect();
         let now = fiat_unix_now()?;
-        Self::aggregate_observations(currency, observations, now, self.max_age, self.max_deviation_bps)
+        Self::aggregate_observations(
+            currency,
+            observations,
+            now,
+            self.max_age,
+            self.max_deviation_bps,
+        )
     }
 
     pub fn aggregate_observations(
@@ -609,21 +626,33 @@ impl FiatRateSource {
         let mut usable = Vec::new();
         let mut saw_stale = false;
         for observation in observations {
-            if observation.rate_numerator <= 0 || observation.rate_denominator <= 0 { continue; }
+            if observation.rate_numerator <= 0 || observation.rate_denominator <= 0 {
+                continue;
+            }
             let observed_age = now_unix.saturating_sub(observation.observed_at_unix);
             let fetched_age = now_unix.saturating_sub(observation.fetched_at_unix);
-            if observation.observed_at_unix > now_unix || observation.fetched_at_unix > now_unix
-                || observed_age > max_age_seconds || fetched_age > max_age_seconds {
+            if observation.observed_at_unix > now_unix
+                || observation.fetched_at_unix > now_unix
+                || observed_age > max_age_seconds
+                || fetched_age > max_age_seconds
+            {
                 saw_stale = true;
                 continue;
             }
-            if usable.iter().any(|accepted: &FiatRateObservation| accepted.source_id == observation.source_id) {
+            if usable
+                .iter()
+                .any(|accepted: &FiatRateObservation| accepted.source_id == observation.source_id)
+            {
                 continue;
             }
             usable.push(observation);
         }
         if usable.len() < 2 {
-            return Err(if saw_stale { FiatRateError::StalePrice } else { FiatRateError::InsufficientSources });
+            return Err(if saw_stale {
+                FiatRateError::StalePrice
+            } else {
+                FiatRateError::InsufficientSources
+            });
         }
 
         // Use checked cross multiplication so extreme provider values fail
@@ -653,10 +682,15 @@ impl FiatRateSource {
         } else {
             let lower = &usable[middle - 1];
             let upper = &usable[middle];
-            let numerator = lower.rate_numerator
+            let numerator = lower
+                .rate_numerator
                 .checked_mul(upper.rate_denominator)
-                .and_then(|value| upper.rate_numerator.checked_mul(lower.rate_denominator)
-                    .and_then(|other| value.checked_add(other)))
+                .and_then(|value| {
+                    upper
+                        .rate_numerator
+                        .checked_mul(lower.rate_denominator)
+                        .and_then(|other| value.checked_add(other))
+                })
                 .ok_or(FiatRateError::ArithmeticOverflow)?;
             let denominator = lower.rate_denominator
                 .checked_mul(upper.rate_denominator)
@@ -666,48 +700,77 @@ impl FiatRateSource {
         };
 
         for observation in &usable {
-            let observed_scaled = observation.rate_numerator.checked_mul(median_denominator)
+            let observed_scaled = observation
+                .rate_numerator
+                .checked_mul(median_denominator)
                 .ok_or(FiatRateError::ArithmeticOverflow)?;
-            let median_scaled = median_numerator.checked_mul(observation.rate_denominator)
+            let median_scaled = median_numerator
+                .checked_mul(observation.rate_denominator)
                 .ok_or(FiatRateError::ArithmeticOverflow)?;
             let difference = observed_scaled.abs_diff(median_scaled);
             let allowed = u128::try_from(median_scaled).ok()
                 .and_then(|value| value.checked_mul(u128::from(max_deviation_bps)))
                 .ok_or(FiatRateError::ArithmeticOverflow)?;
-            if difference.checked_mul(10_000).ok_or(FiatRateError::ArithmeticOverflow)? > allowed {
+            if difference
+                .checked_mul(10_000)
+                .ok_or(FiatRateError::ArithmeticOverflow)?
+                > allowed
+            {
                 return Err(FiatRateError::SourcesDisagree);
             }
         }
 
         let source_ids = usable.iter().map(|item| item.source_id.clone()).collect();
-        let observed_at_unix = usable.iter().map(|item| item.observed_at_unix).min()
+        let observed_at_unix = usable
+            .iter()
+            .map(|item| item.observed_at_unix)
+            .min()
             .ok_or(FiatRateError::InsufficientSources)?;
-        let fetched_at_unix = usable.iter().map(|item| item.fetched_at_unix).max()
+        let fetched_at_unix = usable
+            .iter()
+            .map(|item| item.fetched_at_unix)
+            .max()
             .ok_or(FiatRateError::InsufficientSources)?;
         Ok(FiatRateQuote {
-            currency, rate_numerator: median_numerator, rate_denominator: median_denominator,
-            source_ids, observations: usable, observed_at_unix, fetched_at_unix,
+            currency,
+            rate_numerator: median_numerator,
+            rate_denominator: median_denominator,
+            source_ids,
+            observations: usable,
+            observed_at_unix,
+            fetched_at_unix,
         })
     }
 }
 
 fn fiat_unix_now() -> Result<i64, FiatRateError> {
-    let seconds = SystemTime::now().duration_since(UNIX_EPOCH)
-        .map_err(|_| FiatRateError::InvalidResponse)?.as_secs();
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| FiatRateError::InvalidResponse)?
+        .as_secs();
     i64::try_from(seconds).map_err(|_| FiatRateError::ArithmeticOverflow)
 }
 
 fn fiat_rate_decimal_ratio(value: &serde_json::Value) -> Option<(i128, i128)> {
-    let decimal = value.as_str().map(str::to_owned)
+    let decimal = value
+        .as_str()
+        .map(str::to_owned)
         .or_else(|| value.as_number().map(ToString::to_string))?;
     let (whole, fraction) = decimal.split_once('.').unwrap_or((&decimal, ""));
-    if whole.is_empty() || !whole.chars().all(|c| c.is_ascii_digit())
-        || fraction.len() > 8 || !fraction.chars().all(|c| c.is_ascii_digit()) {
+    if whole.is_empty()
+        || !whole.chars().all(|c| c.is_ascii_digit())
+        || fraction.len() > 8
+        || !fraction.chars().all(|c| c.is_ascii_digit())
+    {
         return None;
     }
     let denominator = 10_i128.checked_pow(u32::try_from(fraction.len()).ok()?)?;
     let whole = whole.parse::<i128>().ok()?;
-    let fraction = if fraction.is_empty() { 0 } else { fraction.parse::<i128>().ok()? };
+    let fraction = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse::<i128>().ok()?
+    };
     let numerator = whole.checked_mul(denominator)?.checked_add(fraction)?;
     (numerator > 0).then_some((numerator, denominator))
 }
@@ -731,9 +794,15 @@ mod fiat_rate_tests {
         let now = 1_800_000_000;
         let quote = FiatRateSource::aggregate_observations(
             FiatCurrency::Ngn,
-            vec![observation("one", 1_500, now, now), observation("two", 1_510, now, now)],
-            now, Duration::from_secs(300), 500,
-        ).unwrap();
+            vec![
+                observation("one", 1_500, now, now),
+                observation("two", 1_510, now, now),
+            ],
+            now,
+            Duration::from_secs(300),
+            500,
+        )
+        .unwrap();
         assert_eq!(quote.rate_numerator, 3_010);
         assert_eq!(quote.rate_denominator, 2);
         assert_eq!(quote.source_ids, vec!["one", "two"]);
@@ -745,8 +814,13 @@ mod fiat_rate_tests {
         let stale = now - 301;
         let result = FiatRateSource::aggregate_observations(
             FiatCurrency::Ghs,
-            vec![observation("one", 12, stale, now), observation("two", 12, stale, now)],
-            now, Duration::from_secs(300), 500,
+            vec![
+                observation("one", 12, stale, now),
+                observation("two", 12, stale, now),
+            ],
+            now,
+            Duration::from_secs(300),
+            500,
         );
         assert_eq!(result, Err(FiatRateError::StalePrice));
     }
@@ -756,8 +830,13 @@ mod fiat_rate_tests {
         let now = 1_800_000_000;
         let result = FiatRateSource::aggregate_observations(
             FiatCurrency::Kes,
-            vec![observation("one", 100, now, now), observation("two", 130, now, now)],
-            now, Duration::from_secs(300), 500,
+            vec![
+                observation("one", 100, now, now),
+                observation("two", 130, now, now),
+            ],
+            now,
+            Duration::from_secs(300),
+            500,
         );
         assert_eq!(result, Err(FiatRateError::SourcesDisagree));
     }
