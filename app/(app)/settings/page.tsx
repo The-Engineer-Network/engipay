@@ -13,6 +13,7 @@ import { useWallet } from "@/contexts/WalletContext"
 import { useStellarWallet } from "@/contexts/StellarWalletContext"
 import { stellarNetwork } from "@/lib/stellar"
 import { activeChain } from "@/lib/wagmi"
+import { VerificationSection } from "@/components/app/VerificationSection"
 import { shortenAddress } from "@/lib/payment-uri"
 import {
   exportData,
@@ -23,6 +24,7 @@ import {
   type BankAccount,
   type DeletionRequest,
 } from "@/lib/api-client"
+import { COUNTRIES, type CountryCode } from "@/lib/currency"
 
 const DELETION_CONFIRMATION = "DELETE"
 
@@ -39,6 +41,9 @@ export default function SettingsPage() {
   const [isLoadingBankAccounts, setIsLoadingBankAccounts] = useState(true)
   const [pendingRemovalId, setPendingRemovalId] = useState<string | null>(null)
   const [removingId, setRemovingId] = useState<string | null>(null)
+  const [country, setCountry] = useState<CountryCode>("NG")
+  const [isLoadingCountry, setIsLoadingCountry] = useState(true)
+  const [isSavingCountry, setIsSavingCountry] = useState(false)
 
   useEffect(() => {
     let cancelled = false
@@ -134,6 +139,22 @@ export default function SettingsPage() {
     }
   }
 
+  const changeCountry = async (next: CountryCode) => {
+    if (next === country) return
+    const previous = country
+    setCountry(next)
+    setIsSavingCountry(true)
+    try {
+      await updateUserCountry(next)
+      toast({ title: "Country updated" })
+    } catch {
+      setCountry(previous)
+      toast({ title: "Could not update your country", variant: "destructive" })
+    } finally {
+      setIsSavingCountry(false)
+    }
+  }
+
   return (
     <div className="mx-auto max-w-2xl space-y-6">
       <PageHeader title="Settings" />
@@ -211,6 +232,49 @@ export default function SettingsPage() {
             <Button variant="outline" className="w-full" onClick={connectWallet}>
               Connect a Stellar wallet
             </Button>
+          )}
+        </CardContent>
+      </Card>
+
+      <VerificationSection />
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base">Country and currency</CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          {isLoadingCountry ? (
+            <p className="text-sm text-muted-foreground">Loading your country…</p>
+          ) : (
+            <>
+              <div className="flex items-center justify-between gap-4">
+                <label htmlFor="settings-country" className="text-sm text-muted-foreground">
+                  Country
+                </label>
+                <select
+                  id="settings-country"
+                  value={country}
+                  onChange={(event) => changeCountry(event.target.value as CountryCode)}
+                  disabled={isSavingCountry}
+                  className="rounded-md border bg-background px-3 py-1.5 text-sm"
+                >
+                  {COUNTRIES.map((option) => (
+                    <option key={option.code} value={option.code}>
+                      {option.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="flex items-center justify-between gap-4">
+                <span className="text-sm text-muted-foreground">Currency</span>
+                <span className="text-sm font-medium">
+                  {COUNTRIES.find((option) => option.code === country)?.currency}
+                </span>
+              </div>
+              <p className="text-sm text-muted-foreground">
+                {COUNTRIES.find((option) => option.code === country)?.payoutNote}
+              </p>
+            </>
           )}
         </CardContent>
       </Card>

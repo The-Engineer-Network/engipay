@@ -1,0 +1,27 @@
+# Load-test-only override. Run from backend/.
+name: engipay-loadtest
+
+services:
+  api:
+    environment:
+      JWT_SECRET: ${JWT_SECRET:-loadtest-only-secret-change-me}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/health || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  k6:
+    image: grafana/k6:1.4.0
+    working_dir: /loadtest
+    volumes:
+      - ../loadtest:/loadtest:ro
+    environment:
+      BASE_URL: http://api:8080
+      JWT_SECRET: ${JWT_SECRET:-loadtest-only-secret-change-me}
+      LOADTEST_USER_A: 11111111-1111-4111-8111-111111111111
+      LOADTEST_USER_B: 22222222-2222-4222-8222-222222222222
+    depends_on:
+      api:
+        condition: service_healthy

@@ -186,6 +186,7 @@ async fn accept<W: WithdrawalStore>(
             StatusUpdate {
                 tx_hash: Some(hash.clone()),
                 confirmed_ledger: None,
+                actual_network_fee: None,
             },
         )
         .await?;
@@ -207,6 +208,7 @@ async fn unknown<W: WithdrawalStore>(
             StatusUpdate {
                 tx_hash: Some(hash.clone()),
                 confirmed_ledger: None,
+                actual_network_fee: None,
             },
         )
         .await?;

@@ -95,6 +95,16 @@ export function jsonResponse(body: unknown, status = 200): Response {
   })
 }
 
+export function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise
+    reject = rejectPromise
+  })
+  return { promise, resolve, reject }
+}
+
 /** Wait for a stubbed fetch promise to settle and the hook to re-render. */
 export async function waitFor(
   predicate: () => boolean,

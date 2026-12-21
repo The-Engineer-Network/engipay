@@ -112,10 +112,12 @@ impl DepositCreditor {
             Err(outcome) => return outcome,
         };
 
-        // 2. Call the ledger.
+        // 2. Call the ledger under the canonical reference, so every watcher
+        // that observed the same payment shares one idempotency key.
+        let reference = canonical_deposit_reference(&deposit.reference);
         match self
             .ledger
-            .deposit(user_id, deposit.money, &deposit.reference)
+            .deposit(user_id, deposit.money, &reference)
             .await
         {
             Ok(receipt) if receipt.replayed => {
@@ -205,6 +207,25 @@ impl DepositCreditor {
             );
         }
     }
+}
+
+// ── Shared idempotency key ─────────────────────────────────────────────────────
+
+/// The canonical ledger reference for one on-chain deposit.
+///
+/// Horizon reports a payment as `stellar:<tx hash>:<paging token>` and the
+/// Soroban watcher as `stellar:<tx hash>` when the RPC reports the payment's
+/// hash (falling back to `soroban:<event id>`). Stripping the Horizon suffix
+/// makes both watchers land on the same ledger reference, so a deposit seen by
+/// both paths is credited exactly once; references that carry no Stellar
+/// transaction hash pass through untouched.
+pub fn canonical_deposit_reference(reference: &str) -> String {
+    if let Some(rest) = reference.strip_prefix("stellar:") {
+        if let Some(hash) = rest.split(':').next().filter(|hash| !hash.is_empty()) {
+            return format!("stellar:{hash}");
+        }
+    }
+    reference.to_owned()
 }
 
 // ── CreditOutcome ──────────────────────────────────────────────────────────────
@@ -311,7 +332,8 @@ mod tests {
             }
         };
 
-        match ledger.call(user_id, deposit.money, &deposit.reference) {
+        let reference = canonical_deposit_reference(&deposit.reference);
+        match ledger.call(user_id, deposit.money, &reference) {
             Ok(false) => (FakeOutcome::Credited, dlq),
             Ok(true) => (FakeOutcome::Replayed, dlq),
             Err(msg) => {
@@ -364,7 +386,7 @@ mod tests {
         let uuid = Uuid::new_v4();
         let deposit = muxed_deposit(42, "stellar:tx001:100");
         let resolver = FakeResolver::default().with(42, uuid);
-        let mut ledger = FakeLedger::default().will_succeed("stellar:tx001:100", false);
+        let mut ledger = FakeLedger::default().will_succeed("stellar:tx001", false);
 
         let (outcome, dlq) = run(&deposit, &resolver, &mut ledger);
 
@@ -373,20 +395,20 @@ mod tests {
         assert_eq!(ledger.calls.len(), 1);
         assert_eq!(ledger.calls[0].0, UserId::from_uuid(uuid));
         assert_eq!(ledger.calls[0].1, Money::from_minor(Asset::Xlm, 10_000_000));
-        assert_eq!(ledger.calls[0].2, "stellar:tx001:100");
+        assert_eq!(ledger.calls[0].2, "stellar:tx001");
     }
 
     #[test]
-    fn reference_is_passed_verbatim_to_ledger() {
+    fn horizon_reference_is_canonicalised_to_the_transaction_hash() {
         let uuid = Uuid::new_v4();
         let reference = "stellar:cafebabe:429496729601";
         let deposit = muxed_deposit(7, reference);
         let resolver = FakeResolver::default().with(7, uuid);
-        let mut ledger = FakeLedger::default().will_succeed(reference, false);
+        let mut ledger = FakeLedger::default().will_succeed("stellar:cafebabe", false);
 
         let (outcome, _) = run(&deposit, &resolver, &mut ledger);
         assert_eq!(outcome, FakeOutcome::Credited);
-        assert_eq!(ledger.calls[0].2, reference);
+        assert_eq!(ledger.calls[0].2, "stellar:cafebabe");
     }
 
     #[test]
@@ -394,7 +416,7 @@ mod tests {
         let uuid = Uuid::new_v4();
         let deposit = muxed_deposit(3, "stellar:tx002:200");
         let resolver = FakeResolver::default().with(3, uuid);
-        let mut ledger = FakeLedger::default().will_succeed("stellar:tx002:200", true);
+        let mut ledger = FakeLedger::default().will_succeed("stellar:tx002", true);
 
         let (outcome, dlq) = run(&deposit, &resolver, &mut ledger);
 
@@ -408,11 +430,11 @@ mod tests {
         let deposit = muxed_deposit(5, "stellar:tx_idem:50");
         let resolver = FakeResolver::default().with(5, uuid);
 
-        let mut ledger1 = FakeLedger::default().will_succeed("stellar:tx_idem:50", false);
+        let mut ledger1 = FakeLedger::default().will_succeed("stellar:tx_idem", false);
         let (first, _) = run(&deposit, &resolver, &mut ledger1);
         assert_eq!(first, FakeOutcome::Credited);
 
-        let mut ledger2 = FakeLedger::default().will_succeed("stellar:tx_idem:50", true);
+        let mut ledger2 = FakeLedger::default().will_succeed("stellar:tx_idem", true);
         let (second, dlq) = run(&deposit, &resolver, &mut ledger2);
         assert_eq!(second, FakeOutcome::Replayed);
         assert!(dlq.is_empty());
@@ -555,7 +577,7 @@ mod tests {
             confirmations: 1,
         };
         let resolver = FakeResolver::default().with(20, uuid);
-        let mut ledger = FakeLedger::default().will_succeed("stellar:tx_money:125", false);
+        let mut ledger = FakeLedger::default().will_succeed("stellar:tx_money", false);
 
         run(&deposit, &resolver, &mut ledger);
 
@@ -578,7 +600,7 @@ mod tests {
             confirmations: 1,
         };
         let resolver = FakeResolver::default().with(30, uuid);
-        let mut ledger = FakeLedger::default().will_succeed("stellar:tx_usdc:50", false);
+        let mut ledger = FakeLedger::default().will_succeed("stellar:tx_usdc", false);
 
         run(&deposit, &resolver, &mut ledger);
 
@@ -635,7 +657,7 @@ mod tests {
         let dep_b = muxed_deposit(999, "stellar:tx_b:2");
         let resolver = FakeResolver::default().with(101, uuid_a);
 
-        let mut la = FakeLedger::default().will_succeed("stellar:tx_a:1", false);
+        let mut la = FakeLedger::default().will_succeed("stellar:tx_a", false);
         let mut lb = FakeLedger::default();
 
         let (out_a, dlq_a) = run(&dep_a, &resolver, &mut la);
@@ -645,5 +667,65 @@ mod tests {
         assert!(dlq_a.is_empty());
         assert_eq!(out_b, FakeOutcome::Dlq(DlqReason::UnknownRecipient));
         assert_eq!(dlq_b.len(), 1);
+    }
+    // ── Shared idempotency across watcher paths (#826) ────────────────────────
+
+    #[test]
+    fn horizon_and_soroban_references_share_one_canonical_key() {
+        assert_eq!(
+            canonical_deposit_reference("stellar:HASH123:0047108"),
+            "stellar:HASH123"
+        );
+        assert_eq!(
+            canonical_deposit_reference("stellar:HASH123"),
+            "stellar:HASH123"
+        );
+        // Without a Stellar transaction hash nothing is rewritten.
+        assert_eq!(
+            canonical_deposit_reference("soroban:0000000017408937983-0000000001"),
+            "soroban:0000000017408937983-0000000001"
+        );
+        assert_eq!(canonical_deposit_reference("base:0xabc:2"), "base:0xabc:2");
+        // Degenerate hash segments pass through unchanged.
+        assert_eq!(canonical_deposit_reference("stellar::7"), "stellar::7");
+    }
+
+    #[test]
+    fn the_same_deposit_seen_via_horizon_and_soroban_is_credited_once() {
+        let uuid = Uuid::new_v4();
+        let custody = stellar_strkey::ed25519::PublicKey([1; 32])
+            .to_string()
+            .as_str()
+            .to_owned();
+        let address = engipay_core::stellar::muxed_deposit_address(&custody, 77).unwrap();
+        let horizon = ObservedDeposit {
+            money: Money::from_minor(Asset::Usdc, 2_000_000),
+            address: address.clone(),
+            reference: "stellar:C0FFEE:0047108".to_owned(),
+            confirmations: 3,
+        };
+        let soroban = ObservedDeposit {
+            money: Money::from_minor(Asset::Usdc, 2_000_000),
+            address,
+            reference: "stellar:C0FFEE".to_owned(),
+            confirmations: 1,
+        };
+
+        let resolver = FakeResolver::default().with(77, uuid);
+        // The ledger replays the second call for the shared canonical key.
+        let mut ledger = FakeLedger::default()
+            .will_succeed("stellar:C0FFEE", false)
+            .will_succeed("stellar:C0FFEE", true);
+
+        let (first, dlq_first) = run(&horizon, &resolver, &mut ledger);
+        let (second, dlq_second) = run(&soroban, &resolver, &mut ledger);
+
+        assert_eq!(first, FakeOutcome::Credited);
+        assert_eq!(second, FakeOutcome::Replayed);
+        assert!(dlq_first.is_empty() && dlq_second.is_empty());
+        // Exactly one canonical reference reached the ledger, twice.
+        assert_eq!(ledger.calls.len(), 2);
+        assert_eq!(ledger.calls[0].2, "stellar:C0FFEE");
+        assert_eq!(ledger.calls[1].2, "stellar:C0FFEE");
     }
 }

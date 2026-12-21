@@ -14,10 +14,12 @@ import {
   CheckCircle,
   Play,
   BookOpen,
-  Zap
+  Zap,
+  Globe
 } from "lucide-react"
 import { useWallet } from "@/contexts/WalletContext"
 import { toast } from "@/hooks/use-toast"
+import { COUNTRIES, type CountryCode, getCountry, saveUserCountry } from "@/lib/country"
 
 interface OnboardingStep {
   id: string
@@ -32,7 +34,18 @@ interface OnboardingStep {
 export function UserOnboarding() {
   const [currentStep, setCurrentStep] = useState(0)
   const [showOnboarding, setShowOnboarding] = useState(false)
+  const [country, setCountry] = useState<CountryCode>("NG")
   const { isConnected, connectWallet } = useWallet()
+
+  useEffect(() => {
+    const stored = localStorage.getItem("engipay-country")
+    if (stored && COUNTRIES.some((c) => c.code === stored)) {
+      setCountry(stored as CountryCode)
+    }
+  }, [])
+
+  const selectedCountry = getCountry(country)
+=======
 
   useEffect(() => {
     // Check if user has completed onboarding
@@ -48,6 +61,13 @@ export function UserOnboarding() {
       title: "Welcome to EngiPay",
       description: "Pay and get paid in crypto, from one app. Let's start with a quick tour of what works today.",
       icon: <Zap className="w-8 h-8" />,
+      completed: true,
+    },
+    {
+      id: "country",
+      title: "Choose Your Country",
+      description: "Pick where you're based so we can show amounts in your currency and only the payout options that work for you.",
+      icon: <Globe className="w-8 h-8" />,
       completed: true,
     },
     {
@@ -69,7 +89,7 @@ export function UserOnboarding() {
     {
       id: "features",
       title: "Explore Features",
-      description: "Send and receive crypto on Base, and pay by scanning a code. Bitcoin, token swaps and Naira conversion are still being built.",
+      description: `Send and receive crypto on Base, and pay by scanning a code. Bitcoin, token swaps and ${selectedCountry.currency} conversion are still being built.`,
       icon: <Coins className="w-8 h-8" />,
       completed: false,
     },
@@ -91,10 +111,14 @@ export function UserOnboarding() {
 
   const completeOnboarding = () => {
     localStorage.setItem("engipay-onboarding-completed", "true")
+    localStorage.setItem("engipay-country", country)
+    saveUserCountry(country).catch(() => {
+      // Saving the country is best-effort; the local choice still applies.
+    })
     setShowOnboarding(false)
     toast({
       title: "Welcome to EngiPay!",
-      description: "You're all set to start sending, receiving and converting.",
+      description: `You're all set to start sending, receiving and converting in ${selectedCountry.currency}.`,
     })
   }
 
@@ -168,9 +192,43 @@ export function UserOnboarding() {
                     <div className="w-12 h-12 bg-primary/15 rounded-full flex items-center justify-center mx-auto mb-2">
                       <TrendingUp className="w-6 h-6 text-primary" />
                     </div>
-                    <p className="text-sm">Sell for Naira</p>
+                    <p className="text-sm">Sell for {selectedCountry.currency}</p>
                   </div>
                 </div>
+              </div>
+            )}
+
+            {currentStepData.id === "country" && (
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 gap-2">
+                  {COUNTRIES.map((option) => (
+                    <button
+                      key={option.code}
+                      type="button"
+                      onClick={() => setCountry(option.code)}
+                      className={`p-3 border rounded-lg text-left transition-colors ${
+                        country === option.code
+                          ? "border-primary bg-primary/10"
+                          : "border-border hover:border-primary/50"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <p className="font-medium text-sm">{option.name}</p>
+                          <p className="text-xs text-muted-foreground">
+                            {option.currency} · {option.payoutMethod}
+                          </p>
+                        </div>
+                        {country === option.code && (
+                          <CheckCircle className="w-5 h-5 text-primary" />
+                        )}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  You can change this later in Settings.
+                </p>
               </div>
             )}
 
@@ -259,9 +317,11 @@ export function UserOnboarding() {
                   <div className="p-3 border border-border rounded-lg text-left">
                     <div className="flex items-center gap-2 mb-1">
                       <TrendingUp className="w-4 h-4 text-primary" />
-                      <h4 className="font-medium text-sm">Sell for Naira</h4>
+                      <h4 className="font-medium text-sm">Sell for {selectedCountry.currency}</h4>
                     </div>
-                    <p className="text-xs text-muted-foreground">Cash out crypto to your Nigerian bank account via the SEP-24 anchor</p>
+                    <p className="text-xs text-muted-foreground">
+                      Cash out crypto to your {selectedCountry.name} {selectedCountry.payoutMethod} via the SEP-24 anchor
+                    </p>
                   </div>
                 </div>
               </div>

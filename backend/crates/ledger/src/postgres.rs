@@ -442,11 +442,27 @@ impl PostgresLedgerStore {
         update_hold_state(&mut tx, hold_reference, "released").await?;
 
         // Outbox event written atomically with the ledger change.
-        let event = crate::outbox::DomainEvent::HoldReleased {
-            user_id: hold.user,
-            asset: hold.asset,
-            amount: hold.amount,
-            reference: hold_reference.to_owned(),
+        let is_withdrawal: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM withdrawals WHERE hold_reference = $1)",
+        )
+        .bind(hold_reference)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let event = if is_withdrawal {
+            crate::outbox::DomainEvent::WithdrawalFailed {
+                user_id: hold.user,
+                asset: hold.asset,
+                amount: hold.amount,
+                reference: hold_reference.to_owned(),
+            }
+        } else {
+            crate::outbox::DomainEvent::HoldReleased {
+                user_id: hold.user,
+                asset: hold.asset,
+                amount: hold.amount,
+                reference: hold_reference.to_owned(),
+            }
         };
         crate::outbox::pg::insert_outbox_event(
             &mut tx,
@@ -554,12 +570,28 @@ impl PostgresLedgerStore {
         update_hold_state(&mut tx, hold_reference, "settled").await?;
 
         // Outbox event written atomically with the ledger change.
-        let event = crate::outbox::DomainEvent::HoldSettled {
-            user_id: hold.user,
-            asset: hold.asset,
-            principal,
-            fee: fee_minor,
-            reference: hold_reference.to_owned(),
+        let is_withdrawal: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM withdrawals WHERE hold_reference = $1)",
+        )
+        .bind(hold_reference)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let event = if is_withdrawal {
+            crate::outbox::DomainEvent::WithdrawalSettled {
+                user_id: hold.user,
+                asset: hold.asset,
+                amount: principal,
+                reference: hold_reference.to_owned(),
+            }
+        } else {
+            crate::outbox::DomainEvent::HoldSettled {
+                user_id: hold.user,
+                asset: hold.asset,
+                principal,
+                fee: fee_minor,
+                reference: hold_reference.to_owned(),
+            }
         };
         crate::outbox::pg::insert_outbox_event(
             &mut tx,

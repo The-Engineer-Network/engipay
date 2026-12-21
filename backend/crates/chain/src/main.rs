@@ -24,7 +24,11 @@ use engipay_chain::routes::router_with_state;
 use engipay_chain::stellar::cursor::{CursorStore, STELLAR_CHAIN_KEY, cursor_to_ledger};
 use engipay_chain::stellar::horizon::cursor_for_ledger;
 use engipay_chain::stellar::payment::{LocalTestnetSigner, PaymentRequest, StellarSigner};
+use engipay_chain::stellar::soroban::{
+    DEFAULT_SOROBAN_POLL, SOROBAN_CHAIN_KEY, watch_soroban_transfers,
+};
 use engipay_chain::stellar::{StellarClient, StellarConfig, StellarNetwork};
+use engipay_chain::workers::balance_monitor::BalanceMonitorWorker;
 use engipay_chain::workers::reconcile::{DEFAULT_INTERVAL as RECONCILE_INTERVAL, ReconcileWorker};
 use engipay_chain::workers::withdrawal::{
     DEFAULT_POLL_INTERVAL, StellarWithdrawalSender, WithdrawalWorker,
@@ -337,13 +341,69 @@ async fn watch() -> anyhow::Result<()> {
         }
     }
 
+    // Start the hot-wallet monitor alongside reconciliation. Each monitor
+    // client is independent of the deposit watcher so balance polling cannot
+    // interfere with deposit ingestion.
+    if let Some(ref monitor_pool) = pool {
+        let monitor_base = match (env::var("BASE_RPC_URL"), env::var("BASE_CUSTODY_ADDRESS")) {
+            (Ok(rpc), Ok(addresses)) => {
+                let addresses: Vec<String> = addresses
+                    .split(',')
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                engipay_chain::evm::BaseClient::new(
+                    engipay_chain::evm::BaseNetwork::Base,
+                    rpc,
+                    &addresses,
+                )
+                .ok()
+            }
+            _ => None,
+        };
+        let monitor_bitcoin = match (
+            env::var("BITCOIN_ESPLORA_URL"),
+            env::var("BITCOIN_CUSTODY_ADDRESS"),
+        ) {
+            (Ok(url), Ok(addresses)) => {
+                let addresses: Vec<String> = addresses
+                    .split(',')
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                Some(engipay_chain::bitcoin::BitcoinEsploraClient::new(
+                    url,
+                    engipay_chain::bitcoin::UtxoWatcher::new(),
+                    addresses,
+                ))
+            }
+            _ => None,
+        };
+        let worker = BalanceMonitorWorker::new(
+            monitor_pool.clone(),
+            stellar.clone(),
+            monitor_base,
+            monitor_bitcoin,
+        );
+        let token = shutdown.clone();
+        tokio::spawn(async move {
+            let interval = env::var("HOT_WALLET_MONITOR_INTERVAL_SECONDS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|seconds| *seconds > 0)
+                .map(Duration::from_secs)
+                .unwrap_or(engipay_chain::workers::balance_monitor::DEFAULT_INTERVAL);
+            worker.run(interval, token).await;
+        });
+        info!("hot-wallet balance monitor started");
+    }
+
     // ── Base (EVM) deposit watcher ──────────────────────────────────────────
     // Started when BASE_RPC_URL and BASE_CUSTODY_ADDRESS are both set;
     // shares the same shutdown token so Ctrl+C stops everything together.
-    if let (Ok(base_rpc), Ok(base_custody)) = (
-        env::var("BASE_RPC_URL"),
-        env::var("BASE_CUSTODY_ADDRESS"),
-    ) {
+    if let (Ok(base_rpc), Ok(base_custody)) =
+        (env::var("BASE_RPC_URL"), env::var("BASE_CUSTODY_ADDRESS"))
+    {
         use engipay_chain::evm::{BaseClient, BaseNetwork};
         use engipay_chain::watch::{ChainWatch, CursorFormat, watch_chain};
 
@@ -369,8 +429,14 @@ async fn watch() -> anyhow::Result<()> {
                 let base_creditor = creditor.clone();
                 let base_shutdown = shutdown.clone();
                 tokio::spawn(async move {
-                    if let Err(e) =
-                        watch_chain(Arc::new(base_client), base_cfg, base_cursor, base_creditor, base_shutdown).await
+                    if let Err(e) = watch_chain(
+                        Arc::new(base_client),
+                        base_cfg,
+                        base_cursor,
+                        base_creditor,
+                        base_shutdown,
+                    )
+                    .await
                     {
                         tracing::error!(error = %e, "Base watcher stopped with error");
                     }
@@ -414,17 +480,71 @@ async fn watch() -> anyhow::Result<()> {
         let btc_cursor = pool.as_ref().map(|p| CursorStore::new(p.clone()));
         let btc_creditor = creditor.clone();
         let btc_shutdown = shutdown.clone();
-        let btc_client = BitcoinEsploraClient::new(esplora_url, utxo_watcher, custody_addrs.clone());
+        let btc_client =
+            BitcoinEsploraClient::new(esplora_url, utxo_watcher, custody_addrs.clone());
         tokio::spawn(async move {
-            if let Err(e) =
-                watch_chain(Arc::new(btc_client), btc_cfg, btc_cursor, btc_creditor, btc_shutdown).await
+            if let Err(e) = watch_chain(
+                Arc::new(btc_client),
+                btc_cfg,
+                btc_cursor,
+                btc_creditor,
+                btc_shutdown,
+            )
+            .await
             {
                 tracing::error!(error = %e, "Bitcoin watcher stopped with error");
             }
         });
         info!(custody = ?custody_addrs, "Bitcoin deposit watcher started");
     } else {
-        info!("BITCOIN_ESPLORA_URL or BITCOIN_CUSTODY_ADDRESS not set; Bitcoin deposits will not be watched");
+        info!(
+            "BITCOIN_ESPLORA_URL or BITCOIN_CUSTODY_ADDRESS not set; Bitcoin deposits will not be watched"
+        );
+    }
+
+    // ── Soroban (RPC) USDC transfer watcher ─────────────────────────────────
+    // Started only when a Stellar RPC URL is configured. It shares the
+    // Horizon watcher's DepositCreditor, so a SAC transfer also observed by
+    // Horizon is credited once, and keeps its own persisted cursor under
+    // SOROBAN_CHAIN_KEY so restarts resume independently.
+    if let Ok(rpc_url) = env::var("STELLAR_RPC_URL") {
+        let rpc_url = rpc_url.trim().trim_end_matches('/').to_owned();
+        if rpc_url.is_empty() {
+            info!("STELLAR_RPC_URL is empty; Soroban USDC transfers will not be watched");
+        } else {
+            let network = stellar.config().network;
+            let custody = stellar.config().custody_account.clone();
+            let soroban_cursor = pool.as_ref().map(|p| CursorStore::new(p.clone()));
+            let soroban_creditor = creditor.clone();
+            let soroban_shutdown = shutdown.clone();
+            let soroban_poll = env::var("SOROBAN_POLL_SECONDS")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .map(Duration::from_secs)
+                .unwrap_or(DEFAULT_SOROBAN_POLL);
+            tokio::spawn(async move {
+                let http = reqwest::Client::new();
+                watch_soroban_transfers(
+                    &http,
+                    &rpc_url,
+                    network,
+                    &custody,
+                    soroban_cursor,
+                    soroban_creditor,
+                    soroban_shutdown,
+                    soroban_poll,
+                )
+                .await;
+            });
+            info!(
+                rpc_url = %rpc_url,
+                cursor_key = SOROBAN_CHAIN_KEY,
+                poll_secs = soroban_poll.as_secs(),
+                "Soroban USDC transfer watcher started"
+            );
+        }
+    } else {
+        info!("STELLAR_RPC_URL not set; Soroban USDC transfers will not be watched");
     }
 
     loop {

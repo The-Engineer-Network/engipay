@@ -3,7 +3,12 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use engipay_api::middleware::rate_limit::RateLimiter;
+use engipay_api::notifications::{
+    EmailSender, FakeEmailSender, NotificationDispatcher, PostgresNotificationStore,
+    SmtpEmailSender,
+};
 use engipay_api::services::destination_screen::StaticBlockList;
+use engipay_api::services::price_source::FiatRateSource;
 use engipay_api::{AppState, config::Config, router};
 use sqlx::postgres::PgPoolOptions;
 use tracing::{info, warn};
@@ -201,12 +206,43 @@ async fn run_server(config: Config) -> anyhow::Result<()> {
     let mut state = AppState::with_fakes(database, config.clone(), RateLimiter::new());
     state.replica_database = replica_database;
 
+    if config.production_mode {
+        state.fiat_rate_source = Arc::new(FiatRateSource::http_default(
+            std::time::Duration::from_secs(config.fiat_rate_max_age_seconds),
+            config.fiat_rate_max_deviation_bps,
+        )?);
+        state
+            .fake_provider_names
+            .retain(|name| *name != "fiat_rate_source (FakeFiatRateSource)");
+    }
+
     if config.production_mode && !state.fake_provider_names.is_empty() {
         let fakes = state.fake_provider_names.join(", ");
         anyhow::bail!(
             "refusing to start in production mode with fake providers: {fakes}. \
              Configure real provider credentials or unset ENGIPAY_ENV=production."
         );
+    }
+
+    if let Some(database) = state.database.clone() {
+        let email_sender: Arc<dyn EmailSender> = match SmtpEmailSender::from_env()? {
+            Some(sender) => Arc::new(sender),
+            None if config.production_mode => {
+                anyhow::bail!("SMTP_HOST and SMTP_FROM must be configured in production")
+            }
+            None => Arc::new(FakeEmailSender::default()),
+        };
+        let dispatcher =
+            NotificationDispatcher::new(PostgresNotificationStore::new(database), email_sender);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+            loop {
+                ticker.tick().await;
+                if let Err(error) = dispatcher.run_once().await {
+                    tracing::error!(%error, "email notification dispatch failed");
+                }
+            }
+        });
     }
 
     // Load withdrawal destination block list from BLOCK_LIST_PATH if set.

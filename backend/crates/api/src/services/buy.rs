@@ -1,54 +1,69 @@
-//! Pricing rules for buying crypto with Naira.
+//! Pricing rules for buying crypto with local fiat.
 //!
-//! Money is integer-only: Naira is held in kobo (1/100 naira) and the asset in
-//! its smallest unit. The rate and fee come from configuration and are never
-//! invented here. With either one unset, no quote can be made.
+//! Money is integer-only: fiat is held in its smallest unit (kobo for Naira,
+//! pesewa for Ghanaian cedi, cents for Kenyan shilling) and the asset in its
+//! smallest unit. The rate comes from the fiat rate source; the fee is
+//! configured. Quotes never invent a fallback rate.
 
 /// How long a quote stays valid. Enforced by the database (`expires_at`), so
 /// the quote and the order check agree on the same clock.
 pub const QUOTE_LIFETIME_SQL: &str = "2 minutes";
 
-/// The configured terms a quote is priced with.
+/// Decimal scale used to retain provider precision without floating point.
+pub const RATE_SCALE: i128 = 1_000_000;
+
+/// Fiat minor-unit price of one whole USDC, multiplied by RATE_SCALE.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Terms {
-    /// Kobo that buy one whole unit of the asset.
-    pub kobo_per_unit: i128,
-    /// Fee in basis points (1/100 of a percent), taken from the Naira amount.
+    pub fiat_minor_per_unit: i128,
     pub fee_bps: u32,
 }
 
 /// A priced buy, all integers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Priced {
-    pub naira_kobo: i128,
-    pub fee_kobo: i128,
+    pub fiat_minor: i128,
+    pub fee_minor: i128,
     pub receive_minor: i128,
 }
 
-/// Prices `naira_kobo` for an asset with `asset_decimals` decimals. Returns
+/// Prices `fiat_minor` for an asset with `asset_decimals` decimals. Returns
 /// `None` when the amount is not positive, the terms are unusable, or the
 /// arithmetic would overflow.
-pub fn price(naira_kobo: i128, terms: Terms, asset_decimals: u32) -> Option<Priced> {
-    if naira_kobo <= 0 || terms.kobo_per_unit <= 0 || terms.fee_bps >= 10_000 {
+pub fn price(fiat_minor: i128, terms: Terms, asset_decimals: u32) -> Option<Priced> {
+    if fiat_minor <= 0 || terms.fiat_minor_per_unit <= 0 || terms.fee_bps >= 10_000 {
         return None;
     }
-    let fee_kobo = naira_kobo.checked_mul(i128::from(terms.fee_bps))? / 10_000;
-    let net_kobo = naira_kobo - fee_kobo;
+    let fee_minor = fiat_minor.checked_mul(i128::from(terms.fee_bps))? / 10_000;
+    let net_minor = fiat_minor - fee_minor;
     let scale = 10_i128.checked_pow(asset_decimals)?;
-    let receive_minor = net_kobo.checked_mul(scale)? / terms.kobo_per_unit;
+    let receive_minor = net_minor
+        .checked_mul(scale)?
+        .checked_mul(RATE_SCALE)?
+        / terms.fiat_minor_per_unit;
     if receive_minor <= 0 {
         return None;
     }
     Some(Priced {
-        naira_kobo,
-        fee_kobo,
+        fiat_minor,
+        fee_minor,
         receive_minor,
     })
 }
 
-/// Parses a Naira amount typed by the user ("5000", "5000.5", "5,000.50")
-/// into kobo. At most two decimal places, no sign, no empty input.
-pub fn parse_naira_to_kobo(input: &str) -> Option<i128> {
+/// Formats a rational USD-to-fiat rate to six decimal places.
+pub fn format_rate(numerator: i128, denominator: i128) -> Option<String> {
+    if numerator <= 0 || denominator <= 0 {
+        return None;
+    }
+    let scaled = numerator.checked_mul(RATE_SCALE)?.checked_div(denominator)?;
+    Some(format_fixed(scaled, 6))
+}
+
+/// Parses a fiat amount typed by the user ("5000", "5000.5", "5,000.50")
+/// into its smallest unit. At most two decimal places, no sign, no empty
+/// input. All supported currencies use two decimal places.
+pub fn parse_fiat_to_minor(input: &str) -> Option<i128> {
     let cleaned: String = input.trim().chars().filter(|c| *c != ',').collect();
     let (whole, frac) = match cleaned.split_once('.') {
         Some((whole, frac)) => (whole, frac),
@@ -73,6 +88,11 @@ pub fn parse_naira_to_kobo(input: &str) -> Option<i128> {
     whole.checked_mul(100)?.checked_add(frac)
 }
 
+/// Parses a Naira amount typed by the user into kobo.
+pub fn parse_naira_to_kobo(input: &str) -> Option<i128> {
+    parse_fiat_to_minor(input)
+}
+
 /// Formats an integer amount in its smallest unit as a fixed-point decimal
 /// with exactly `decimals` fractional digits ("12.3456789").
 pub fn format_fixed(minor: i128, decimals: u32) -> String {
@@ -95,7 +115,7 @@ mod tests {
     use super::*;
 
     const TERMS: Terms = Terms {
-        kobo_per_unit: 150_000,
+        fiat_minor_per_unit: 150_000 * RATE_SCALE,
         fee_bps: 100, // 1%
     };
 
@@ -104,8 +124,36 @@ mod tests {
         // ₦5,000.00 = 500_000 kobo. Fee 1% = 5_000 kobo. Net 495_000 kobo.
         // 495_000 kobo / 150_000 kobo-per-USDC = 3.3 USDC = 33_000_000 at 7dp.
         let priced = price(500_000, TERMS, 7).unwrap();
-        assert_eq!(priced.fee_kobo, 5_000);
+        assert_eq!(priced.fee_minor, 5_000);
         assert_eq!(priced.receive_minor, 33_000_000);
+    }
+
+    #[test]
+    fn a_cedi_quote_is_priced_in_pesewas() {
+        // GH₵500.00 = 50_000 pesewas. Fee 1% = 500 pesewas. Net 49_500 pesewas.
+        // 49_500 pesewas / 1_200 pesewas-per-USDC = 41.25 USDC = 412_500_000 at 7dp.
+        let terms = Terms {
+            fiat_minor_per_unit: 1_200 * RATE_SCALE,
+            fee_bps: 100,
+        };
+        let priced = price(50_000, terms, 7).unwrap();
+        assert_eq!(priced.fiat_minor, 50_000);
+        assert_eq!(priced.fee_minor, 500);
+        assert_eq!(priced.receive_minor, 412_500_000);
+    }
+
+    #[test]
+    fn a_shilling_quote_is_priced_in_cents() {
+        // KSh1,000.00 = 100_000 cents. Fee 1% = 1_000 cents. Net 99_000 cents.
+        // 99_000 cents / 13_000 cents-per-USDC = 7.6153846 USDC at 7dp.
+        let terms = Terms {
+            fiat_minor_per_unit: 13_000 * RATE_SCALE,
+            fee_bps: 100,
+        };
+        let priced = price(100_000, terms, 7).unwrap();
+        assert_eq!(priced.fiat_minor, 100_000);
+        assert_eq!(priced.fee_minor, 1_000);
+        assert_eq!(priced.receive_minor, 76_153_846);
     }
 
     #[test]
@@ -115,7 +163,7 @@ mod tests {
             ..TERMS
         };
         let priced = price(150_000, terms, 7).unwrap();
-        assert_eq!(priced.fee_kobo, 0);
+        assert_eq!(priced.fee_minor, 0);
         assert_eq!(priced.receive_minor, 10_000_000);
     }
 
@@ -123,7 +171,7 @@ mod tests {
     fn an_amount_too_small_to_receive_anything_is_refused() {
         // 1 kobo at 10_000_000_000 kobo per USDC is less than one smallest unit.
         let expensive = Terms {
-            kobo_per_unit: 10_000_000_000,
+            fiat_minor_per_unit: 10_000_000_000 * RATE_SCALE,
             fee_bps: 0,
         };
         assert_eq!(price(1, expensive, 7), None);
@@ -137,7 +185,7 @@ mod tests {
             price(
                 500_000,
                 Terms {
-                    kobo_per_unit: 0,
+                    fiat_minor_per_unit: 0,
                     fee_bps: 0
                 },
                 7
@@ -148,7 +196,7 @@ mod tests {
             price(
                 500_000,
                 Terms {
-                    kobo_per_unit: 1,
+                    fiat_minor_per_unit: 1,
                     fee_bps: 10_000
                 },
                 7
@@ -169,6 +217,17 @@ mod tests {
     fn malformed_naira_input_is_refused() {
         for bad in ["", ".", "-5", "5.", "5.555", "abc", "1e3", "5 000"] {
             assert_eq!(parse_naira_to_kobo(bad), None, "{bad:?} should be refused");
+        }
+    }
+
+    #[test]
+    fn cedi_and_shilling_input_is_parsed_into_minor_units() {
+        assert_eq!(parse_fiat_to_minor("500"), Some(50_000));
+        assert_eq!(parse_fiat_to_minor("500.5"), Some(50_050));
+        assert_eq!(parse_fiat_to_minor("1,000.25"), Some(100_025));
+        assert_eq!(parse_fiat_to_minor(" 0.01 "), Some(1));
+        for bad in ["", ".", "-5", "5.", "5.555", "abc", "1e3", "5 000"] {
+            assert_eq!(parse_fiat_to_minor(bad), None, "{bad:?} should be refused");
         }
     }
 

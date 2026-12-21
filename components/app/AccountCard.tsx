@@ -1,4 +1,5 @@
 "use client"
+export { VerificationSection as default, VerificationSection } from "./VerificationSection"
 
 import { useEffect, useState, type FormEvent } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
