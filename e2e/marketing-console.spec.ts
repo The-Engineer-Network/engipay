@@ -16,6 +16,9 @@ function isThirdPartyNoise(message: ConsoleMessage): boolean {
     url.startsWith("https://pulse.walletconnect.org/") ||
     url.startsWith("https://api.web3modal.org/") ||
     url.endsWith("/_vercel/insights/script.js") ||
+    // The browser reports the page as the location for a blocked script, so
+    // match the URL in the message text too.
+    message.text().includes("/_vercel/insights/script.js") ||
     message.text().includes("not found on Allowlist - update configuration on cloud.reown.com")
   )
 }
@@ -36,7 +39,9 @@ for (const route of MARKETING_ROUTES) {
   test(`${route} loads without console errors`, async ({ page }) => {
     const errors = collectConsoleErrors(page)
 
-    await page.goto(route)
+    // Third-party providers keep network connections open after hydration;
+    // waiting for `load` makes these unrelated requests decide the timeout.
+    await page.goto(route, { waitUntil: "domcontentloaded" })
     await expect(page.locator("main")).toBeVisible()
 
     // The theme toggle renders only after hydration. Waiting for it means

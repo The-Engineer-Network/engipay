@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test"
+import { mockConnectedStellarWallet } from "./helpers/mock-stellar-wallet"
 
 /**
  * SEP-7 receive QR end-to-end test.
@@ -13,61 +14,6 @@ import { expect, test } from "@playwright/test"
 /** A known-valid Stellar public key (G…) used as the connected account. */
 const MOCK_ADDRESS = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5"
 const TEST_AMOUNT = "50.00"
-
-/**
- * Injects a fake Freighter extension into the page. The real freighter-api
- * library talks to the extension through window.postMessage; answering those
- * messages makes StellarWalletProvider restore a connected Stellar account on
- * load (combined with the persisted "engipay-stellar-connected" flag).
- */
-async function mockConnectedStellarWallet(
-  page: import("@playwright/test").Page,
-  address: string
-) {
-  await page.addInitScript((mockAddress) => {
-    // `window.freighter` short-circuits the library's isConnected() check.
-    ;(window as unknown as { freighter: boolean }).freighter = true
-    localStorage.setItem("engipay-stellar-connected", "true")
-
-    window.addEventListener("message", (event: MessageEvent) => {
-      if (event.source !== window) return
-      const data = event.data
-      if (!data || data.source !== "FREIGHTER_EXTERNAL_MSG_REQUEST") return
-
-      let response: Record<string, unknown> = {}
-      switch (data.type) {
-        case "REQUEST_CONNECTION_STATUS":
-          response = { isConnected: true }
-          break
-        case "REQUEST_PUBLIC_KEY":
-          response = { publicKey: mockAddress }
-          break
-        case "REQUEST_NETWORK_DETAILS":
-          // Must match the app's configured Stellar network so no
-          // "network mismatch" warning blocks the receive UI.
-          response = {
-            networkDetails: {
-              network: "testnet",
-              networkName: "Testnet",
-              networkUrl: "https://horizon-testnet.stellar.org",
-              networkPassphrase: "Test SDF Network ; September 2015",
-            },
-          }
-          break
-      }
-
-      window.postMessage(
-        {
-          source: "FREIGHTER_EXTERNAL_MSG_RESPONSE",
-          // The library matches responses with this (misspelled) correlation id.
-          messagedId: data.messageId,
-          ...response,
-        },
-        window.location.origin
-      )
-    })
-  }, address)
-}
 
 test("receive renders a SEP-7 code with the connected Stellar address and amount", async ({
   page,
