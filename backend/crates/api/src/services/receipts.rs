@@ -346,4 +346,57 @@ mod tests {
         let signed = signer.sign(sample_receipt()).unwrap();
         signer.verify(&signed).unwrap();
     }
+
+    #[derive(Deserialize)]
+    struct SharedTestVectors {
+        key_id: String,
+        signing_key_seed_base64: String,
+        public_key_base64: String,
+        vectors: Vec<SharedTestVector>,
+    }
+
+    #[derive(Deserialize)]
+    struct SharedTestVector {
+        name: String,
+        receipt: Receipt,
+        canonical_json: String,
+        signature_base64: String,
+    }
+
+    #[test]
+    fn shared_vectors_match_canonical_bytes_and_signatures() {
+        let vectors: SharedTestVectors = serde_json::from_str(include_str!(
+            "../../../../../docs/test-vectors/receipt-signing.json"
+        ))
+        .unwrap();
+        let signer = ReceiptSigner::new(
+            vectors.key_id.clone(),
+            &vectors.signing_key_seed_base64,
+            HashMap::new(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            signer.current_public_key_base64(),
+            vectors.public_key_base64
+        );
+
+        for vector in vectors.vectors {
+            let canonical = canonical_bytes(&vector.receipt).unwrap();
+            assert_eq!(
+                canonical,
+                vector.canonical_json.as_bytes(),
+                "canonical bytes differ for {}",
+                vector.name
+            );
+
+            let signed = signer.sign(vector.receipt).unwrap();
+            assert_eq!(
+                signed.signature, vector.signature_base64,
+                "signature differs for {}",
+                vector.name
+            );
+            signer.verify(&signed).unwrap();
+        }
+    }
 }

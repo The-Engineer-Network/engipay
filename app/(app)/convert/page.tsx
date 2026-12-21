@@ -24,6 +24,8 @@ import {
 } from "@/lib/api-client"
 import {
   canRequestQuote,
+  formatConversionRate,
+  fromLedgerMinorUnits,
   isQuoteExpired,
   msUntilExpiry,
   scheduleQuote,
@@ -58,6 +60,9 @@ export default function ConvertPage() {
         setQuote(state.quote)
         setQuoteError(state.error)
         setQuoteLoading(state.loading)
+        if (state.quote) {
+          setNow(Date.now())
+        }
       },
     )
     return () => controller.cancel()
@@ -92,20 +97,14 @@ export default function ConvertPage() {
     setConvertError(null)
     setConvertSuccess(null)
     try {
-      const idempotencyKey =
-        typeof crypto !== "undefined" && "randomUUID" in crypto
-          ? crypto.randomUUID()
-          : `${Date.now()}-${Math.random().toString(36).slice(2)}`
       const result = await executeConversion({
-        from,
-        to,
-        amount,
-        idempotencyKey,
+        quote_id: quote.id,
       })
+      const received = fromLedgerMinorUnits(result.amount_out, result.to_asset)
       setConvertSuccess(
-        result?.amountOut
-          ? `Converted ${amount} ${from} to ${result.amountOut} ${to}.`
-          : `Converted ${amount} ${from} to ${to}.`,
+        received
+          ? `Converted ${amount} ${from} to ${received} ${result.to_asset}.`
+          : `Converted ${amount} ${from} to ${result.to_asset}.`,
       )
       setQuote(null)
       setRefreshKey((key) => key + 1)
@@ -172,7 +171,7 @@ export default function ConvertPage() {
             <div className="flex gap-2">
               <Input
                 id="convert-receive"
-                value={quote?.amountOut ?? ""}
+                value={quote ? fromLedgerMinorUnits(quote.amount_out, quote.to_asset) : ""}
                 readOnly
                 aria-readonly="true"
                 placeholder="0.00"
@@ -199,20 +198,26 @@ export default function ConvertPage() {
           <dl className="space-y-2 rounded-md border border-border p-4 text-sm">
             <div className="flex justify-between gap-4">
               <dt className="text-muted-foreground">Rate</dt>
-              <dd className="text-muted-foreground">{quote?.rate ?? "—"}</dd>
+              <dd className="text-muted-foreground">
+                {quote ? formatConversionRate(quote.rate, quote.from_asset, quote.to_asset) : "—"}
+              </dd>
             </div>
             <div className="flex justify-between gap-4">
               <dt className="text-muted-foreground">Fee</dt>
-              <dd className="text-muted-foreground">{quote?.fee ?? "—"}</dd>
+              <dd className="text-muted-foreground">
+                {quote ? `${fromLedgerMinorUnits(quote.fee, quote.from_asset)} ${quote.from_asset}` : "—"}
+              </dd>
             </div>
             <div className="flex justify-between gap-4 border-t border-border pt-2 font-medium">
               <dt>You receive</dt>
-              <dd>{quote?.amountOut ?? "—"}</dd>
+              <dd>
+                {quote ? `${fromLedgerMinorUnits(quote.amount_out, quote.to_asset)} ${quote.to_asset}` : "—"}
+              </dd>
             </div>
             <div className="flex justify-between gap-4">
               <dt className="text-muted-foreground">Expires</dt>
               <dd className="text-muted-foreground">
-                {quote ? (quoteExpired ? "Expired" : quote.expiresAt) : "—"}
+                {quote ? (quoteExpired ? "Expired" : quote.expires_at) : "—"}
               </dd>
             </div>
           </dl>

@@ -1,0 +1,4 @@
+destination,asset,amount,memo
+bob,USDC,600.00,first-recipient
+carol,USDC,500.00,second-recipient
+not-a-destination,USDC,1.00,invalid-row

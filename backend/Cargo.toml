@@ -14,6 +14,7 @@ publish = false
 [workspace.dependencies]
 engipay-core = { path = "crates/core" }
 engipay-ledger = { path = "crates/ledger" }
+engipay-chain = { path = "crates/chain" }
 
 anyhow = "1"
 axum = "0.8"

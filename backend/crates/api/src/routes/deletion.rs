@@ -140,30 +140,38 @@ async fn get_export(
     };
 
     let transactions: Option<Vec<TransactionExport>> = if params.include_transactions {
-        // Get transactions for this user
-        let transactions = sqlx::query_as!(
-            TransactionExportRow,
-            "SELECT id, asset, amount_minor, created_at, reference FROM user_transactions WHERE user_id = $1",
-            user_id.as_uuid()
+        // Get transactions for this user.
+        // Uses a runtime query instead of `sqlx::query_as!` so the API compiles
+        // offline with `SQLX_OFFLINE=true` and no database running. Note that
+        // `user_transactions` does not exist in the current migrations, so
+        // `cargo sqlx prepare` cannot generate a cache entry for it.
+        let transactions = sqlx::query_as::<_, TransactionExportRow>(
+            "SELECT id, asset, amount_minor::text AS amount_minor, created_at::text AS created_at, reference FROM user_transactions WHERE user_id = $1",
         )
+        .bind(user_id.as_uuid())
         .fetch_all(pool)
         .await
         .map_err(|err| {
             ApiError::Internal(anyhow::anyhow!("failed to get transactions: {}", err))
         })?;
-        Some(
-            transactions
-                .into_iter()
-                .map(|t| TransactionExport {
-                    id: t.id.to_string(),
-                    asset: t.asset,
-                    amount_minor: t.amount_minor,
-                    amount: format_minor(Asset::Usdc, t.amount_minor),
-                    created_at: t.created_at,
-                    reference: t.reference,
-                })
-                .collect(),
-        )
+        let mut exported = Vec::with_capacity(transactions.len());
+        for t in transactions {
+            let amount_minor = t.amount_minor.parse::<i128>().map_err(|err| {
+                ApiError::Internal(anyhow::anyhow!(
+                    "failed to parse transaction amount: {}",
+                    err
+                ))
+            })?;
+            exported.push(TransactionExport {
+                id: t.id.to_string(),
+                asset: t.asset,
+                amount_minor,
+                amount: format_minor(Asset::Usdc, amount_minor),
+                created_at: t.created_at,
+                reference: t.reference,
+            });
+        }
+        Some(exported)
     } else {
         None
     };
@@ -197,10 +205,11 @@ fn format_minor(asset: Asset, minor: i128) -> String {
 }
 
 /// Database query result row for transactions.
+#[derive(sqlx::FromRow)]
 struct TransactionExportRow {
     id: uuid::Uuid,
     asset: String,
-    amount_minor: i128,
+    amount_minor: String,
     created_at: String,
     reference: String,
 }

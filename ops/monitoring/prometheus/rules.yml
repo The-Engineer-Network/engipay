@@ -1,0 +1,75 @@
+groups:
+  - name: api
+    rules:
+      - alert: ApiHighErrorRate
+        expr: |
+          sum(rate(http_requests_total{status=~"5.."}[5m]))
+            /
+          sum(rate(http_requests_total[5m]))
+            > 0.05
+        for: 5m
+        labels:
+          severity: warning
+          service: api
+        annotations:
+          summary: "API error rate above 5%"
+          description: "5xx responses are {{ $value | humanizePercentage }} of all API requests over the last 5 minutes."
+
+      - alert: ApiHighLatency
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le) (rate(http_request_duration_seconds_bucket[5m]))
+          ) > 1
+        for: 5m
+        labels:
+          severity: warning
+          service: api
+        annotations:
+          summary: "API p95 latency above 1s"
+          description: "The 95th percentile request latency is {{ $value | humanizeDuration }} over the last 5 minutes."
+
+  - name: chain
+    rules:
+      - alert: ChainWatcherLag
+        expr: chain_watcher_lag_blocks > 10
+        for: 5m
+        labels:
+          severity: warning
+          service: chain
+        annotations:
+          summary: "Chain watcher is lagging behind the chain head"
+          description: "The watcher is {{ $value }} blocks behind the chain head."
+
+      - alert: ChainDlqGrowing
+        expr: chain_dlq_size > 0
+        for: 10m
+        labels:
+          severity: warning
+          service: chain
+        annotations:
+          summary: "Dead-letter queue is not empty"
+          description: "The dead-letter queue holds {{ $value }} entries and has not drained for 10 minutes."
+
+      - alert: ChainWithdrawalAgeHigh
+        expr: chain_withdrawal_oldest_age_seconds > 3600
+        for: 10m
+        labels:
+          severity: warning
+          service: chain
+        annotations:
+          summary: "Oldest pending withdrawal is older than 1 hour"
+          description: "The oldest pending withdrawal has been waiting for {{ $value | humanizeDuration }}."
+
+      - alert: ChainReconciliationDiscrepancy
+        expr: chain_reconciliation_discrepancy > 0
+        for: 5m
+        labels:
+          severity: critical
+          service: chain
+        annotations:
+          summary: "Reconciliation discrepancy detected"
+          description: "Reconciliation reports a discrepancy of {{ $value }} between on-chain and internal state."
+</｜｜DSML｜｜ parameter>
+</｜｜DSML｜｜ invoke>
+</｜｜DSML｜｜ calls>

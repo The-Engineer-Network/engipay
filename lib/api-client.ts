@@ -9,10 +9,9 @@
 
 export {
   ApiRequestError,
+  ApiRequestError as ApiError,
   ACCOUNT_FROZEN_ERROR_CODE,
   ACCOUNT_FROZEN_EVENT,
-  readSessionToken,
-  writeSessionToken,
   clearSessionToken,
 } from "./api.ts"
 import {
@@ -21,7 +20,27 @@ import {
   apiRequest,
   apiPublicRequest,
   clearSessionToken,
+  readSessionToken as readRawSessionToken,
+  writeSessionToken as writeRawSessionToken,
 } from "./api.ts"
+
+/** The signed-in session token, or null when missing or malformed. */
+export function readSessionToken(): string | null {
+  const token = readRawSessionToken()
+  if (typeof token !== "string" || token.length === 0 || /\s/.test(token)) {
+    return null
+  }
+  return token
+}
+
+/** Keeps the session token after a successful sign-in, or clears it if blank/malformed. */
+export function writeSessionToken(token: string): void {
+  if (typeof token !== "string" || token.length === 0 || /\s/.test(token)) {
+    clearSessionToken()
+    return
+  }
+  writeRawSessionToken(token)
+}
 
 /** Returns true only for the API's account-frozen error. */
 export function isAccountFrozenError(error: unknown): error is ApiRequestError {
@@ -73,6 +92,36 @@ export interface StellarChallengeResponse {
   network_passphrase: string
 }
 
+export interface StellarVerifyRequest {
+  transaction: string
+  account: string
+}
+
+// ── Stellar SEP-10 auth (#799) ────────────────────────────────────────────────
+
+/** GET /v1/auth/stellar/challenge — fetch a SEP-10 challenge transaction to sign. */
+export async function requestStellarChallenge(
+  account: string
+): Promise<StellarChallengeResponse> {
+  const result = await apiPublicRequest<StellarChallengeResponse>(
+    `/v1/auth/stellar/challenge?account=${encodeURIComponent(account)}`
+  )
+  if (!result) throw new Error("API did not return a Stellar challenge.")
+  return result
+}
+
+/** POST /v1/auth/stellar/verify — exchange a signed SEP-10 challenge for a session token. */
+export async function verifyStellarChallenge(
+  req: StellarVerifyRequest
+): Promise<SessionResponse> {
+  const result = await apiPublicRequest<SessionResponse>("/v1/auth/stellar/verify", {
+    method: "POST",
+    body: JSON.stringify(req),
+  })
+  if (!result) throw new Error("API did not return a session.")
+  return result
+}
+
 export interface DepositAddress {
   address: string
   asset: string
@@ -86,11 +135,52 @@ export interface Balance {
   amount: string
 }
 
-export interface WithdrawalRequest {
-  user_id: string
+// ── Withdrawals (#800) ───────────────────────────────────────────────────────
+
+/** Terminal statuses — once reached the status page stops polling. */
+export const WITHDRAWAL_FINAL_STATUSES = [
+  "completed",
+  "failed",
+] as const
+
+export type WithdrawalFinalStatus = (typeof WITHDRAWAL_FINAL_STATUSES)[number]
+
+/** Every withdrawal status the EngiPay API and chain worker can return. */
+export type WithdrawalStatus =
+  | "pending_broadcast"
+  | "cooling_off"
+  | "broadcasting"
+  | "broadcast_accepted"
+  | "confirmed"
+  | "pending_manual_review"
+  | WithdrawalFinalStatus
+
+export interface CreateWithdrawalRequest {
   amount: number
   estimated_network_fee: number
   destination: string
+  /** Asset to withdraw, e.g. `USDC`, `XLM`, `ETH`, `BTC`. */
+  asset: string
+  /** Chain the withdrawal is sent on, e.g. `stellar`, `base`, `bitcoin`. */
+  chain: string
+}
+
+export type WithdrawalRequest = CreateWithdrawalRequest
+
+export interface WithdrawalReceiptPayload {
+  receipt_id: string
+  receipt_type: string
+  ledger_transaction_id: string
+  amount_minor: string
+  asset: string
+  timestamp: string
+  key_id: string
+  metadata?: Record<string, string>
+}
+
+export interface SignedWithdrawalReceipt {
+  receipt: WithdrawalReceiptPayload
+  signature: string
 }
 
 export interface WithdrawalResponse {
@@ -98,7 +188,61 @@ export interface WithdrawalResponse {
   user_id: string
   amount: number
   estimated_network_fee: number
-  status: string
+  status: WithdrawalStatus
+  receipt: SignedWithdrawalReceipt
+}
+
+export interface Withdrawal {
+  id: string
+  /** Amount in the asset's smallest unit (e.g. stroops, wei, satoshis). */
+  amount: number
+  estimated_network_fee: number
+  /** Destination on-chain address. */
+  destination: string
+  status: WithdrawalStatus
+  /**
+   * ISO-8601 timestamp until which funds are held for new-address cooling-off.
+   * Present only when status is "cooling_off".
+   */
+  cooling_off_until?: string | null
+  /** On-chain transaction hash, available once accepted by the network. */
+  tx_hash?: string | null
+}
+
+function generateIdempotencyKey(): string {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return globalThis.crypto.randomUUID()
+  }
+  return `${Date.now()}-${Math.random().toString(36).slice(2)}`
+}
+
+/**
+ * POST /v1/withdrawals — request an on-chain withdrawal.
+ * Sends an `Idempotency-Key` header so retries do not create duplicate withdrawals.
+ */
+export async function createWithdrawal(
+  request: CreateWithdrawalRequest,
+  idempotencyKey?: string
+): Promise<WithdrawalResponse> {
+  const key = idempotencyKey?.trim() || generateIdempotencyKey()
+  const result = await apiRequest<WithdrawalResponse>("/v1/withdrawals", {
+    method: "POST",
+    headers: {
+      "Idempotency-Key": key,
+    },
+    body: JSON.stringify(request),
+  })
+  if (!result) throw new Error("API did not return a withdrawal.")
+  return result
+}
+
+/** GET /v1/withdrawals/:id — fetch a single withdrawal. */
+export async function getWithdrawal(id: string): Promise<Withdrawal> {
+  const result = await apiRequest<Withdrawal>(
+    `/v1/withdrawals/${encodeURIComponent(id)}`
+  )
+  if (!result) throw new Error("API did not return a withdrawal.")
+  return result
 }
 
 export interface TransferRequest {
@@ -170,6 +314,15 @@ export interface PaymentRequestSummary {
   amount_paid: string
   amount_remaining: string
   created_at: string
+}
+
+// ── Authenticated endpoints ───────────────────────────────────────────────────
+
+/** GET /v1/me — the signed-in user's tag, tier and daily limit. */
+export async function getMe(): Promise<MeResponse> {
+  const result = await apiRequest<MeResponse>("/v1/me")
+  if (!result) throw new Error("API did not return account info.")
+  return result
 }
 
 // ── Balances & transactions (#671) ────────────────────────────────────────────
@@ -359,9 +512,87 @@ export async function removeBankAccount(id: string): Promise<void> {
   })
 }
 
-// ── Convert (#676) ───────────────────────────────
+// ── Convert (#676, #801) ──────────────────────────────────────────────────────
 
-/* … truncated 1406 chars — edit only what you need near the top … */
+/** Request body for POST /v1/convert/quote (`routes/convert.rs`). */
+export interface ConvertQuoteRequest {
+  from_asset: string
+  to_asset: string
+  /** Amount of `from_asset` in its smallest unit, as a decimal integer string. */
+  amount: string
+}
+
+/** Priced conversion quote returned by POST /v1/convert/quote (`routes/convert.rs`). */
+export interface ConvertQuote {
+  id: string
+  from_asset: string
+  to_asset: string
+  /** Amount in (source), smallest unit, decimal string. */
+  amount_in: string
+  /** Amount out (target), smallest unit, decimal string. */
+  amount_out: string
+  /** Fee deducted from `amount_in`, in source-asset smallest units. */
+  fee: string
+  /** Rate as "numerator/denominator" (to_minor per from_minor). */
+  rate: string
+  /** Price source identifiers used to calculate this quote. */
+  price_sources: string[]
+  /** RFC 3339 instant after which this quote can no longer be executed. */
+  expires_at: string
+}
+
+/** Request body for POST /v1/convert/execute (`routes/convert.rs`). */
+export interface ExecuteConversionRequest {
+  quote_id: string
+}
+
+/** Result returned by POST /v1/convert/execute (`routes/convert.rs`). */
+export interface ExecuteConversionResponse {
+  conversion_id: string
+  status: string
+  /** Amount credited to the user in `to_asset` smallest units, decimal string. */
+  amount_out: string
+  to_asset: string
+}
+
+/**
+ * Derives a deterministic Idempotency-Key header from the quote id so
+ * double clicks or retries cannot convert the same quote twice.
+ */
+export function convertIdempotencyKey(quoteId: string): string {
+  return `convert:${quoteId}`
+}
+
+/** POST /v1/convert/quote — fetch a live conversion quote. */
+export async function getConvertQuote(
+  req: ConvertQuoteRequest
+): Promise<ConvertQuote> {
+  const result = await apiRequest<ConvertQuote>("/v1/convert/quote", {
+    method: "POST",
+    body: JSON.stringify(req),
+  })
+  if (!result) throw new Error("API did not return a conversion quote.")
+  return result
+}
+
+/** POST /v1/convert/execute — execute a quoted conversion atomically. */
+export async function executeConversion(
+  req: ExecuteConversionRequest
+): Promise<ExecuteConversionResponse> {
+  const quoteId = req.quote_id.trim()
+  if (!quoteId) {
+    throw new ApiRequestError(400, "bad_request", "A quote id is required.")
+  }
+  const result = await apiRequest<ExecuteConversionResponse>("/v1/convert/execute", {
+    method: "POST",
+    headers: {
+      "Idempotency-Key": convertIdempotencyKey(quoteId),
+    },
+    body: JSON.stringify({ quote_id: quoteId }),
+  })
+  if (!result) throw new Error("API did not return a conversion.")
+  return result
+}
 
 
 // ── Payment Requests (#690, #620, #730) ───────────────────────────────────────
@@ -407,13 +638,6 @@ export async function payPaymentRequest(
     method: "POST",
     body: JSON.stringify(req),
   })
-}
-
-/** GET /v1/me — the signed-in user's tag, tier and daily limit. */
-export async function getMe(): Promise<MeResponse> {
-  const result = await apiRequest<MeResponse>("/v1/me")
-  if (!result) throw new Error("API did not return account info.")
-  return result
 }
 
 // ── KYC / identity verification (#857) ────────────────────────────────────────

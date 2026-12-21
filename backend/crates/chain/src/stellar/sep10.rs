@@ -186,4 +186,48 @@ mod tests {
         // This would fail because challenge is for mainnet but signer is testnet
         // In a real test we'd need a mock HTTP client
     }
+    #[tokio::test]
+    async fn challenge_is_fetched_from_the_anchor_auth_endpoint() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/auth"))
+            .and(query_param("account", "GCUSTODY"))
+            .and(query_param("home_domain", "anchor.example.com"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "transaction": "AAAAAgAAAAGV7fg=",
+                "network_passphrase": "Test SDF Network ; September 2015"
+            })))
+            .mount(&server)
+            .await;
+
+        let http = reqwest::Client::new();
+        let challenge = get_challenge(&http, &server.uri(), "GCUSTODY", Some("anchor.example.com"))
+            .await
+            .unwrap();
+        assert_eq!(
+            challenge.network_passphrase,
+            "Test SDF Network ; September 2015"
+        );
+        assert!(!challenge.transaction.is_empty());
+    }
+
+    #[tokio::test]
+    async fn anchor_failures_surface_as_auth_errors() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/auth"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let http = reqwest::Client::new();
+        let result = get_challenge(&http, &server.uri(), "GCUSTODY", None).await;
+        assert!(result.is_err(), "an anchor 404 must not yield a challenge");
+    }
 }

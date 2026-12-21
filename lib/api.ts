@@ -16,6 +16,17 @@ export const SESSION_EXPIRED_EVENT = "engipay:session-expired"
 /** Message shown to the user when an expired session is cleared. */
 export const SESSION_EXPIRED_MESSAGE = "Your session expired. Sign in again."
 
+/** Countries the app supports, with the currency each one uses. */
+export type SupportedCountry = "NG" | "GH" | "KE"
+
+/** The signed-in user's profile as returned by the API. */
+export interface UserProfile {
+  id?: string
+  email?: string
+  name?: string
+  country?: SupportedCountry | string | null
+}
+
 /** A failed API call. `code` is the stable error code the API returns. */
 export class ApiRequestError extends Error {
   readonly status: number
@@ -115,4 +126,23 @@ export async function apiRequest<T>(path: string, init: RequestInit = {}): Promi
 /** Calls an endpoint that needs no session, such as the sign-in steps. */
 export async function apiPublicRequest<T>(path: string, init: RequestInit = {}): Promise<T | undefined> {
   return send<T>(path, init, null)
+}
+
+/** Reads the signed-in user's profile, including their selected country. */
+export async function getCountry(): Promise<SupportedCountry | null> {
+  const profile = await apiRequest<UserProfile>("/api/user/profile")
+  const country = profile?.country
+  if (country === "NG" || country === "GH" || country === "KE") return country
+  return null
+}
+
+/** Saves the signed-in user's selected country to their profile. */
+export async function updateCountry(country: SupportedCountry): Promise<SupportedCountry> {
+  const profile = await apiRequest<UserProfile>("/api/user/profile", {
+    method: "PATCH",
+    body: JSON.stringify({ country }),
+  })
+  const saved = profile?.country
+  if (saved === "NG" || saved === "GH" || saved === "KE") return saved
+  return country
 }
