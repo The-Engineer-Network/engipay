@@ -197,6 +197,25 @@ async fn mount_finalized(server: &MockServer, number_hex: &str) {
         .await;
 }
 
+/// Mounts one finalized-height response, then lets a later response take over.
+/// This models the head moving while a deposit is still below the confirmation
+/// threshold.
+async fn mount_finalized_once(server: &MockServer, number_hex: &str) {
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_partial_json(json!({
+            "method": "eth_getBlockByNumber",
+            "params": ["finalized", false]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": { "number": number_hex, "hash": "0xreorg-head" }
+        })))
+        .up_to_n_times(1)
+        .mount(server)
+        .await;
+}
+
 /// Mounts the `eth_getLogs` response (empty by default ─ these tests are about
 /// the native-ETH path).
 async fn mount_logs(server: &MockServer, result: Value) {
@@ -225,6 +244,23 @@ async fn mount_block(server: &MockServer, number_hex: &str, block: Value) {
         .await;
 }
 
+/// Mounts one block response. A later mock for the same height can then model
+/// the replacement block returned after a reorganisation.
+async fn mount_block_once(server: &MockServer, number_hex: &str, block: Value) {
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_partial_json(json!({
+            "method": "eth_getBlockByNumber",
+            "params": [number_hex, true]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc": "2.0", "id": 1, "result": block
+        })))
+        .up_to_n_times(1)
+        .mount(server)
+        .await;
+}
+
 /// Mounts the recorded `eth_getBlockReceipts(n)` response.
 async fn mount_receipts(server: &MockServer, number_hex: &str, receipts: Value) {
     Mock::given(method("POST"))
@@ -236,6 +272,23 @@ async fn mount_receipts(server: &MockServer, number_hex: &str, receipts: Value) 
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "jsonrpc": "2.0", "id": 1, "result": receipts
         })))
+        .mount(server)
+        .await;
+}
+
+/// Mounts one receipt response for a block that will be replaced. The next
+/// response for the same height can describe the replacement transaction.
+async fn mount_receipts_once(server: &MockServer, number_hex: &str, receipts: Value) {
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_partial_json(json!({
+            "method": "eth_getBlockReceipts",
+            "params": [number_hex]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc": "2.0", "id": 1, "result": receipts
+        })))
+        .up_to_n_times(1)
         .mount(server)
         .await;
 }
@@ -547,6 +600,141 @@ async fn re_scan_is_idempotent() {
     let second = client.deposits_since(100).await.unwrap();
 
     assert_eq!(first, second);
+}
+
+/// An unconfirmed deposit must not be credited if a reorganisation removes it
+/// before the 12-confirmation threshold. The second scan sees the replacement
+/// chain's empty block at the same height.
+#[tokio::test]
+async fn reorg_removing_unconfirmed_deposit_is_never_creditable() {
+    let server = MockServer::start().await;
+    mount_finalized_once(&server, "0x6e").await; // 110: 11 confirmations
+    mount_finalized(&server, "0x6f").await; // 111: the old block would be final
+    mount_logs(&server, json!([])).await;
+
+    mount_block_once(
+        &server,
+        "0x64",
+        json!({
+            "number": "0x64",
+            "hash": "0xold-block",
+            "parentHash": "0xold-parent",
+            "transactions": [plain_send(
+                "0xreorg-removed",
+                SENDER,
+                json!(CUSTODY_LOWER),
+                ONE_ETH
+            )]
+        }),
+    )
+    .await;
+    mount_receipts_once(
+        &server,
+        "0x64",
+        json!([recorded_receipt("0xreorg-removed", "0x1")]),
+    )
+    .await;
+
+    // The first pass scans the old block. All later blocks are empty. On the
+    // second pass, block 100 is replaced by an empty block as well.
+    mount_empty_blocks(&server, 101, 111).await;
+    mount_empty_block(&server, 100).await;
+
+    let client = client(&server);
+    let first = client.deposits_since(100).await.unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].reference, "base:eth:0xreorg-removed");
+    assert_eq!(first[0].confirmations, 11);
+    assert!(!is_creditable(&client, &first[0]));
+
+    let after_reorg = client.deposits_since(100).await.unwrap();
+    assert!(
+        after_reorg.is_empty(),
+        "an orphaned transaction must disappear before it can be credited"
+    );
+}
+
+/// When a reorganisation replaces an unconfirmed transaction, only the
+/// transaction in the final chain may be credited. Re-scanning that final
+/// chain must keep the replacement reference singular.
+#[tokio::test]
+async fn reorg_replacement_credits_only_the_final_transaction_once() {
+    let server = MockServer::start().await;
+    mount_finalized_once(&server, "0x6e").await; // old transaction: 11 confirmations
+    mount_finalized(&server, "0x70").await; // replacement: 13 confirmations
+    mount_logs(&server, json!([])).await;
+
+    mount_block_once(
+        &server,
+        "0x64",
+        json!({
+            "number": "0x64",
+            "hash": "0xold-block",
+            "parentHash": "0xold-parent",
+            "transactions": [plain_send(
+                "0xreorg-old",
+                SENDER,
+                json!(CUSTODY_LOWER),
+                ONE_ETH
+            )]
+        }),
+    )
+    .await;
+    mount_receipts_once(
+        &server,
+        "0x64",
+        json!([recorded_receipt("0xreorg-old", "0x1")]),
+    )
+    .await;
+
+    mount_block(
+        &server,
+        "0x64",
+        json!({
+            "number": "0x64",
+            "hash": "0xreplacement-block",
+            "parentHash": "0xreplacement-parent",
+            "transactions": [plain_send(
+                "0xreorg-new",
+                SENDER,
+                json!(CUSTODY_LOWER),
+                ODD_WEI
+            )]
+        }),
+    )
+    .await;
+    mount_receipts(
+        &server,
+        "0x64",
+        json!([recorded_receipt("0xreorg-new", "0x1")]),
+    )
+    .await;
+    mount_empty_blocks(&server, 101, 112).await;
+
+    let client = client(&server);
+    let before_finality = client.deposits_since(100).await.unwrap();
+    assert_eq!(before_finality.len(), 1);
+    assert_eq!(before_finality[0].reference, "base:eth:0xreorg-old");
+    assert!(!is_creditable(&client, &before_finality[0]));
+
+    let final_chain = client.deposits_since(100).await.unwrap();
+    assert_eq!(final_chain.len(), 1);
+    assert_eq!(final_chain[0].reference, "base:eth:0xreorg-new");
+    assert_eq!(final_chain[0].confirmations, 13);
+    assert!(is_creditable(&client, &final_chain[0]));
+    assert!(!final_chain
+        .iter()
+        .any(|deposit| deposit.reference == "base:eth:0xreorg-old"));
+
+    let rescanned = client.deposits_since(100).await.unwrap();
+    assert_eq!(
+        rescanned
+            .iter()
+            .filter(|deposit| deposit.reference == "base:eth:0xreorg-new")
+            .count(),
+        1,
+        "a final-chain rescan must not produce a second replacement deposit"
+    );
 }
 
 /// Scenario 9: USDC and ETH in one poll.
