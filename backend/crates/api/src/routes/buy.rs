@@ -18,6 +18,7 @@ use crate::AppState;
 use crate::error::ApiError;
 use crate::routes::auth::AuthUser;
 use crate::services::buy::{self, QUOTE_LIFETIME_SQL, Terms};
+use crate::services::price_source::{FiatCurrency, FiatRateObservation};
 use crate::services::receipt::{self, Receipt, ReceiptType, SignedReceipt};
 
 pub fn routes() -> Router<AppState> {
@@ -58,9 +59,15 @@ impl BuyCurrency {
     /// Number of minor units in one whole unit of the currency.
     pub fn minor_units(self) -> i128 {
         match self {
-            Self::Ngn => 100,
-            Self::Ghs => 100,
-            Self::Kes => 100,
+            Self::Ngn | Self::Ghs | Self::Kes => 100,
+        }
+    }
+
+    pub fn fiat_currency(self) -> FiatCurrency {
+        match self {
+            Self::Ngn => FiatCurrency::Ngn,
+            Self::Ghs => FiatCurrency::Ghs,
+            Self::Kes => FiatCurrency::Kes,
         }
     }
 
@@ -111,10 +118,17 @@ pub struct QuoteResponse {
     /// Asset the user receives, as a fixed-point decimal.
     pub receive: String,
     pub receive_decimals: u32,
-    /// Minor units per whole unit of the asset at this quote.
+    /// Legacy field name; this is fiat minor units per USDC multiplied by RATE_SCALE.
     pub kobo_per_unit: String,
-    /// Price source identifier used for the configured rate.
+    /// Exact USD-to-fiat rate used for the quote.
+    pub fiat_rate_numerator: String,
+    pub fiat_rate_denominator: String,
+    pub fiat_rate: String,
+    /// Provider ids and individual observed/fetched timestamps used in the median.
     pub price_sources: Vec<String>,
+    pub rate_observations: Vec<FiatRateObservation>,
+    pub rate_observed_at_unix: i64,
+    pub rate_fetched_at_unix: i64,
     /// Payment methods available in the quote's country.
     pub payment_methods: Vec<&'static str>,
     /// RFC 3339 instant after which the quote can no longer be used.
@@ -176,44 +190,67 @@ async fn create_quote(
         ));
     }
 
-    // No rate or fee configured means no quote. The rate is never invented.
-    let (Some(kobo_per_unit), Some(fee_bps)) =
-        (state.config.buy_kobo_per_usdc, state.config.buy_fee_bps)
-    else {
+    let Some(fee_bps) = state.config.buy_fee_bps else {
         return Err(ApiError::Unavailable(NOT_CONFIGURED.to_string()));
     };
 
-    let naira_kobo = buy::parse_naira_to_kobo(&req.naira_amount).ok_or_else(|| {
+    let fiat_minor = buy::parse_fiat_to_minor(&req.naira_amount).ok_or_else(|| {
         ApiError::BadRequest(format!(
             "Enter a {} amount such as 5000 or 5000.50.",
             currency.label()
         ))
     })?;
 
+    let fiat_rate = state
+        .fiat_rate_source
+        .quote(currency.fiat_currency())
+        .await
+        .map_err(|error| ApiError::Unavailable(format!("Fiat rates are unavailable: {error}")))?;
+
+    // One USDC is treated as one USD for this fiat corridor. Keep all money
+    // arithmetic integer-only and retain six decimal places of rate precision.
+    let fiat_minor_per_unit = fiat_rate
+        .rate_numerator
+        .checked_mul(currency.minor_units())
+        .and_then(|value| value.checked_mul(buy::RATE_SCALE))
+        .and_then(|value| value.checked_div(fiat_rate.rate_denominator))
+        .filter(|value| *value > 0)
+        .ok_or_else(|| ApiError::Unavailable("Fiat rate cannot be represented safely.".to_string()))?;
+
     let terms = Terms {
-        kobo_per_unit,
+        fiat_minor_per_unit,
         fee_bps,
     };
-    let priced = buy::price(naira_kobo, terms, Asset::Usdc.decimals()).ok_or_else(|| {
+    let priced = buy::price(fiat_minor, terms, Asset::Usdc.decimals()).ok_or_else(|| {
         ApiError::BadRequest("This amount is too small to buy any USDC.".to_string())
     })?;
 
+    let rate_observations = serde_json::to_value(&fiat_rate.observations)
+        .map_err(|error| ApiError::Internal(anyhow::anyhow!("could not serialize fiat rate provenance: {error}")))?;
     let row = sqlx::query(
         r#"INSERT INTO buy_quotes
-               (user_id, asset, naira_kobo, fee_kobo, receive_minor, kobo_per_unit, fee_bps, expires_at, price_sources)
-           VALUES ($1, $2, $3::numeric, $4::numeric, $5::numeric, $6::numeric, $7, now() + $8::interval, $9::text[])
+               (user_id, asset, currency, naira_kobo, fee_kobo, receive_minor,
+                kobo_per_unit, fee_bps, expires_at, price_sources,
+                fiat_rate_numerator, fiat_rate_denominator, rate_observations)
+           VALUES ($1, $2, $3, $4::numeric, $5::numeric, $6::numeric,
+                   $7::numeric, $8, now() + $9::interval, $10::text[],
+                   $11::numeric, $12::numeric, $13::jsonb)
            RETURNING id,
                      to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS expires_at"#,
     )
     .bind(user_id)
     .bind(Asset::Usdc.symbol())
-    .bind(priced.naira_kobo.to_string())
-    .bind(priced.fee_kobo.to_string())
+    .bind(currency.code())
+    .bind(priced.fiat_minor.to_string())
+    .bind(priced.fee_minor.to_string())
     .bind(priced.receive_minor.to_string())
-    .bind(kobo_per_unit.to_string())
+    .bind(fiat_minor_per_unit.to_string())
     .bind(i32::try_from(fee_bps).map_err(|_| ApiError::Unavailable(NOT_CONFIGURED.to_string()))?)
     .bind(QUOTE_LIFETIME_SQL)
-    .bind(["configured-env"])
+    .bind(&fiat_rate.source_ids)
+    .bind(fiat_rate.rate_numerator.to_string())
+    .bind(fiat_rate.rate_denominator.to_string())
+    .bind(rate_observations)
     .fetch_one(db)
     .await
     .map_err(db_error)?;
@@ -222,12 +259,19 @@ async fn create_quote(
         id: row.try_get("id").map_err(db_error)?,
         asset: Asset::Usdc,
         currency: currency.code(),
-        naira_kobo: priced.naira_kobo.to_string(),
-        fee_kobo: priced.fee_kobo.to_string(),
+        naira_kobo: priced.fiat_minor.to_string(),
+        fee_kobo: priced.fee_minor.to_string(),
         receive: buy::format_fixed(priced.receive_minor, Asset::Usdc.decimals()),
         receive_decimals: Asset::Usdc.decimals(),
-        kobo_per_unit: kobo_per_unit.to_string(),
-        price_sources: vec!["configured-env".to_owned()],
+        kobo_per_unit: fiat_minor_per_unit.to_string(),
+        fiat_rate_numerator: fiat_rate.rate_numerator.to_string(),
+        fiat_rate_denominator: fiat_rate.rate_denominator.to_string(),
+        fiat_rate: buy::format_rate(fiat_rate.rate_numerator, fiat_rate.rate_denominator)
+            .unwrap_or_else(|| format!("{}/{}", fiat_rate.rate_numerator, fiat_rate.rate_denominator)),
+        price_sources: fiat_rate.source_ids,
+        rate_observations: fiat_rate.observations,
+        rate_observed_at_unix: fiat_rate.observed_at_unix,
+        rate_fetched_at_unix: fiat_rate.fetched_at_unix,
         payment_methods: currency.payment_methods().to_vec(),
         expires_at: row.try_get("expires_at").map_err(db_error)?,
     };
