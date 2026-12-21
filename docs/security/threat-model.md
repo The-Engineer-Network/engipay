@@ -10,15 +10,15 @@ Method: STRIDE-style analysis per trust boundary. For each threat we name the co
 
 | Path | Entry point (code) | Notes |
 |---|---|---|
-| Wallet sign-in (EVM + Stellar) | `backend/crates/api/src/routes/auth.rs`, `routes/auth/{nonce,siwe,stellar,user}.rs`, `auth/{jwt,stellar}.rs` | Issues bearer JWT used by all protected money routes. |
-| Deposit address provisioning | `POST/GET /v1/deposit-address` (`routes/deposits.rs`) | Returns a custodial deposit address per user/chain; persists in `deposit_addresses`. |
-| On-chain deposit detection & crediting | `backend/crates/chain/src/{lib,main,watch,deposit_creditor}.rs`, `stellar/*`, `services/deposit_*` | Chain service observes chain events and credits the ledger. |
-| Withdrawal request & execution | `POST/GET /v1/withdrawals` (`routes/withdrawals.rs`), `services/{destination_screen,cooling_off,receipts,withdrawal_review}.rs`, `backend/crates/chain/src/workers/withdrawal.rs`, `routes/create_wallet.rs` (internal) | Places a hold, screens destination, then the chain worker signs/broadcasts. |
-| Quote/settle (fee hold) | `POST /v1/quotes`, `POST /v1/settles` (`routes/quotes.rs`, `routes/settles.rs`) | Locks a fee schedule version; settles a hold idempotently. |
-| Naira on/off-ramp (anchor) | `routes/naira.rs`, SEP-10/SEP-24 calls to anchor | Starts interactive SEP-24 deposit/withdrawal; tracks and credits/debits. |
-| Operator / internal commands | `backend/crates/chain/src/routes/{mod,create_wallet,estimate_fee,transaction_status,balances}.rs`, `dlq_commands.rs` | Internal HTTP (`/internal/*`) and DLQ operator actions. |
-| Webhooks / external callbacks | `routes/naira.rs` (SEP-24 polling model today) | No generic inbound webhook receiver in the API today (see gaps). |
-| Keys & secrets | `config.rs` (API/chain), `auth/jwt.rs`, chain signer/watcher env | JWT secret, Stellar server secret, custody/signer keys, DB credentials. |
+| Wallet sign-in (EVM + Stellar) | [`backend/crates/api/src/routes/auth.rs`](../../backend/crates/api/src/routes/auth.rs), [`auth/nonce.rs`](../../backend/crates/api/src/routes/auth/nonce.rs), [`auth/siwe.rs`](../../backend/crates/api/src/routes/auth/siwe.rs), [`auth/stellar.rs`](../../backend/crates/api/src/routes/auth/stellar.rs), [`auth/jwt.rs`](../../backend/crates/api/src/auth/jwt.rs) | Issues bearer JWT used by all protected money routes. |
+| Deposit address provisioning | `POST/GET /v1/deposit-address` ([`routes/deposits.rs`](../../backend/crates/api/src/routes/deposits.rs)) | Returns a custodial deposit address per user/chain; persists in `deposit_addresses`. |
+| On-chain deposit detection & crediting | [`chain/src/watch.rs`](../../backend/crates/chain/src/watch.rs), [`chain/src/deposit_creditor.rs`](../../backend/crates/chain/src/deposit_creditor.rs), chain-specific watchers and deposit services | Chain service observes chain events and credits the ledger. |
+| Withdrawal request & execution | `POST/GET /v1/withdrawals` ([`routes/withdrawals.rs`](../../backend/crates/api/src/routes/withdrawals.rs)), withdrawal services, [`chain/src/workers/withdrawal.rs`](../../backend/crates/chain/src/workers/withdrawal.rs), internal [`routes/create_wallet.rs`](../../backend/crates/chain/src/routes/create_wallet.rs) | Places a hold, screens destination, then the chain worker signs/broadcasts. |
+| Quote/settle (fee hold) | `POST /v1/quotes` ([`routes/quotes.rs`](../../backend/crates/api/src/routes/quotes.rs)), `POST /v1/settles` ([`routes/settles.rs`](../../backend/crates/api/src/routes/settles.rs)) | Locks a fee schedule version; settles a hold idempotently. |
+| Naira on/off-ramp (anchor) | [`routes/naira.rs`](../../backend/crates/api/src/routes/naira.rs), SEP-10/SEP-24 calls to anchor | Starts interactive SEP-24 deposit/withdrawal; tracks and credits/debits. |
+| Operator / internal commands | [`chain/src/routes/mod.rs`](../../backend/crates/chain/src/routes/mod.rs), internal chain routes, [`chain/src/dlq_commands.rs`](../../backend/crates/chain/src/dlq_commands.rs) | Internal HTTP (`/internal/*`) and DLQ operator actions. |
+| Webhooks / external callbacks | [`routes/naira.rs`](../../backend/crates/api/src/routes/naira.rs) (SEP-24 polling model today) | No generic inbound webhook receiver in the API today (see gaps). |
+| Keys & secrets | [`backend/crates/api/src/config.rs`](../../backend/crates/api/src/config.rs), [`backend/crates/chain/src/lib.rs`](../../backend/crates/chain/src/lib.rs), [`auth/jwt.rs`](../../backend/crates/api/src/auth/jwt.rs) | JWT secret, Stellar server secret, custody/signer keys, DB credentials. |
 
 **Out of scope:** UI-only bugs, pure availability DoS below app layer, third-party wallet/anchor compromises except how we bound their impact, and issues already tracked elsewhere (see follow-ups).
 
@@ -119,20 +119,23 @@ Legend: **Control** = present in code. **PARTIAL** = exists but incomplete / rel
 | Stellar server secret leak (SEP-10) | S | Loaded from config (`routes/auth/stellar.rs` requires it). | **PARTIAL** — same secret-handling follow-up. |
 | Secrets in logs/errors | I | Logging middleware exists; errors mapped to `ApiError`. | **PARTIAL** — needs redaction audit. Follow-up: verify no secrets/PII in logs. |
 
-## Follow-up issues (to file / link)
+## Follow-up issues
 
-The items below are the concrete gaps this model identified. They should be filed as GitHub issues and linked back here (replace `TBD` with issue numbers). The session token used to draft this document could not create GitHub issues in the org repo, so these are recorded as actionable follow-ups to open:
+The following existing issues track related work:
 
-1. **[security] Enforce revocation-check coverage + cleanup for JWT `jti` logout** — verify every authenticated path rejects revoked tokens; add revocation TTL/cleanup. (Paths: `routes/auth.rs`, `auth/jwt.rs`, auth middleware/extractors.) 
-2. **[security] Per-user deposit attribution for Base/Bitcoin (shared custody address today)** — implement per-user derivation/attribution; see `docs/issue-notes/372-deposit-attribution.md`.
-3. **[security] Authenticate internal `/internal/*` chain-service routes** — defense-in-depth beyond network isolation (service token/mTLS). (Paths: `chain/routes/mod.rs`, API->chain client.)
-4. **[security] Server-side fee/limit validation for withdrawals** — do not trust client `estimated_network_fee` beyond bounds; bind to server quote. (`routes/withdrawals.rs`.)
-5. **[security] Confirm end-to-end idempotency for withdrawal create/broadcast/settle** — require idempotency key; prove no double-broadcast on retry. (`middleware/idempotency.rs`, `workers/withdrawal.rs`.)
-6. **[security] Destination screening: replace static block list with live sanctions/risk feed** — (`services/destination_screen.rs`.)
-7. **[security] SEP-24/anchor webhook authenticity & idempotent crediting** — verify signatures/HMAC and idempotency before adding/using callbacks. (`routes/naira.rs`.)
-8. **[security] Secrets handling: rotation, entropy checks, and log redaction audit** — JWT/stellar/server/DB secrets. (`config.rs`, `auth/jwt.rs`, logging.)
+- [#873 — List and revoke signed-in sessions](https://github.com/The-Engineer-Network/engipay/issues/873) covers user session revocation. Confirm revocation checks across every authenticated route and define retention/cleanup for revoked `jti` values and expired nonces.
+- [#372 — Decide how Base and Bitcoin deposits are attributed](https://github.com/The-Engineer-Network/engipay/issues/372) records the design decision; [#522 — Per-user Base deposit addresses with CREATE2 forwarders](https://github.com/The-Engineer-Network/engipay/issues/522) is closed as not planned. Per-user Base and Bitcoin deposit attribution remains unresolved in code; see [`372-deposit-attribution.md`](../issue-notes/372-deposit-attribution.md).
 
-Also related/known: #794/#796/#797 (CI/quality gates), #372 deposit attribution note, and the custody/key model in `docs/issue-notes/372-deposit-attribution.md`.
+The following gaps still need separate tracker issues:
+
+- Authenticate chain-service `/internal/*` routes ([`chain/src/routes/mod.rs`](../../backend/crates/chain/src/routes/mod.rs)).
+- Bind withdrawal fees to server-side quotes and verify create/broadcast/settle idempotency ([`routes/withdrawals.rs`](../../backend/crates/api/src/routes/withdrawals.rs), [`chain/src/workers/withdrawal.rs`](../../backend/crates/chain/src/workers/withdrawal.rs)).
+- Replace placeholder destination screening ([`services/destination_screen.rs`](../../backend/crates/api/src/services/destination_screen.rs)).
+- Make SEP-24 completion crediting idempotent and authenticate any future callbacks ([`routes/naira.rs`](../../backend/crates/api/src/routes/naira.rs)).
+- Authenticate and audit DLQ/operator actions ([`chain/src/dlq_commands.rs`](../../backend/crates/chain/src/dlq_commands.rs)).
+- Harden secret storage, rotation, entropy, and log redaction ([`backend/crates/api/src/config.rs`](../../backend/crates/api/src/config.rs), [`backend/crates/chain/src/lib.rs`](../../backend/crates/chain/src/lib.rs), [`auth/jwt.rs`](../../backend/crates/api/src/auth/jwt.rs)).
+
+Issue creation was attempted, but the repository did not grant this account `CreateIssue` permission. A maintainer needs to file and link these follow-ups before they can be considered tracked.
 
 ## How to keep this current
 

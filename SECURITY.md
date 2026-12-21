@@ -1,4 +1,4 @@
-﻿# Security policy
+# Security policy
 
 EngiPay handles money. We take every report seriously and are grateful to people who report problems responsibly.
 
