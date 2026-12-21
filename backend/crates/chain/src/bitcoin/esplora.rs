@@ -138,7 +138,11 @@ impl BitcoinEsploraClient {
             if response_txid.eq_ignore_ascii_case(&expected_txid) {
                 return Ok(());
             }
-            return Err(ChainError::Rejected(format!(
+            // A success status means the node may already have accepted
+            // the transaction. Keep the outcome retryable rather than marking
+            // the withdrawal permanently failed; resubmitting the same raw
+            // transaction is safe because duplicate broadcasts are idempotent.
+            return Err(ChainError::Unavailable(format!(
                 "Esplora returned transaction id {response_txid:?}, expected {expected_txid}"
             )));
         }
@@ -388,7 +392,7 @@ mod broadcast_tests {
     }
 
     #[tokio::test]
-    async fn mismatched_success_txid_is_rejected() {
+    async fn mismatched_success_txid_is_retryable() {
         let server = MockServer::start().await;
         let expected = Txid::from_bytes([0x55; 32]);
         let actual = hex::encode([0x56; 32]);
@@ -404,7 +408,7 @@ mod broadcast_tests {
             .broadcast(&[0x05], &expected)
             .await
             .unwrap_err();
-        assert!(matches!(error, ChainError::Rejected(_)));
+        assert!(matches!(error, ChainError::Unavailable(_)));
     }
 
     #[tokio::test]
