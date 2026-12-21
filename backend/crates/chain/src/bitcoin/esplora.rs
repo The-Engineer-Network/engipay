@@ -97,6 +97,87 @@ impl BitcoinEsploraClient {
     }
 }
 
+
+impl BitcoinEsploraClient {
+    /// Broadcasts a signed raw Bitcoin transaction through Esplora.
+    ///
+    /// Esplora's `POST /tx` endpoint accepts the raw transaction as
+    /// hexadecimal text and returns the transaction ID. Explicit duplicate
+    /// responses are successful so retrying the same signed transaction is
+    /// safe. Transport failures, timeouts, rate limits and server failures
+    /// are retryable; other client errors are permanent rejections.
+    pub async fn broadcast(&self, raw_tx: &[u8], expected_txid: &Txid) -> Result<(), ChainError> {
+        if raw_tx.is_empty() {
+            return Err(ChainError::Rejected(
+                "cannot broadcast an empty Bitcoin transaction".to_owned(),
+            ));
+        }
+
+        let expected_txid = hex::encode(expected_txid.as_bytes());
+        let url = format!("{}/tx", self.base_url);
+        let response = self
+            .http
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, "text/plain")
+            .body(hex::encode(raw_tx))
+            .send()
+            .await
+            .map_err(|error| {
+                ChainError::Unavailable(format!("Esplora broadcast request failed: {error}"))
+            })?;
+
+        let status = response.status();
+        let body = response.text().await.map_err(|error| {
+            ChainError::Unavailable(format!(
+                "could not read Esplora broadcast response: {error}"
+            ))
+        })?;
+        let response_txid = body.trim();
+
+        if status.is_success() {
+            if response_txid.eq_ignore_ascii_case(&expected_txid) {
+                return Ok(());
+            }
+            return Err(ChainError::Rejected(format!(
+                "Esplora returned transaction id {response_txid:?}, expected {expected_txid}"
+            )));
+        }
+
+        if status.is_client_error() && is_already_known_transaction(response_txid) {
+            tracing::info!(
+                txid = %expected_txid,
+                "Bitcoin transaction is already known to Esplora"
+            );
+            return Ok(());
+        }
+
+        let reason = format!("Esplora returned HTTP {status}: {}", response_txid);
+        if status.is_server_error()
+            || status == reqwest::StatusCode::REQUEST_TIMEOUT
+            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        {
+            return Err(ChainError::Unavailable(reason));
+        }
+
+        Err(ChainError::Rejected(reason))
+    }
+}
+
+/// Recognises explicit duplicate-transaction responses without treating
+/// unrelated HTTP 400 errors as successful broadcasts.
+fn is_already_known_transaction(body: &str) -> bool {
+    let body = body.to_ascii_lowercase();
+    [
+        "txn-already-in-mempool",
+        "already in mempool",
+        "txn-already-known",
+        "already in block chain",
+        "already in blockchain",
+    ]
+    .iter()
+    .any(|message| body.contains(message))
+}
+
 impl ChainClient for BitcoinEsploraClient {
     fn chain(&self) -> Chain {
         Chain::Bitcoin
@@ -201,4 +282,138 @@ fn parse_txid(hex_str: &str) -> Txid {
     let len = bytes.len().min(32);
     arr[..len].copy_from_slice(&bytes[..len]);
     Txid::from_bytes(arr)
+}
+
+
+#[cfg(test)]
+mod broadcast_tests {
+    use super::*;
+    use wiremock::matchers::{body_string_contains, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn client(server: &MockServer) -> BitcoinEsploraClient {
+        BitcoinEsploraClient::new(server.uri(), UtxoWatcher::new(), Vec::new())
+    }
+
+    #[tokio::test]
+    async fn broadcast_posts_hex_transaction_and_verifies_returned_txid() {
+        let server = MockServer::start().await;
+        let raw_tx = vec![0x01, 0x02, 0xab, 0xff];
+        let txid = Txid::from_bytes([0xab; 32]);
+        let txid_hex = hex::encode(txid.as_bytes());
+
+        Mock::given(method("POST"))
+            .and(path("/tx"))
+            .and(body_string_contains("0102abff"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(txid_hex))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        client(&server).broadcast(&raw_tx, &txid).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn duplicate_mempool_broadcast_is_idempotent_success() {
+        let server = MockServer::start().await;
+        let txid = Txid::from_bytes([0x11; 32]);
+
+        Mock::given(method("POST"))
+            .and(path("/tx"))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_string("txn-already-in-mempool"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        client(&server)
+            .broadcast(&[0x01], &txid)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn already_confirmed_broadcast_is_idempotent_success() {
+        let server = MockServer::start().await;
+        let txid = Txid::from_bytes([0x22; 32]);
+
+        Mock::given(method("POST"))
+            .and(path("/tx"))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_string("Transaction already in block chain"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        client(&server)
+            .broadcast(&[0x02], &txid)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_transaction_is_permanent() {
+        let server = MockServer::start().await;
+        let txid = Txid::from_bytes([0x33; 32]);
+
+        Mock::given(method("POST"))
+            .and(path("/tx"))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_string("bad-txns-inputs-missingorspent"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let error = client(&server).broadcast(&[0x03], &txid).await.unwrap_err();
+        assert!(matches!(error, ChainError::Rejected(_)));
+    }
+
+    #[tokio::test]
+    async fn server_failure_is_retryable() {
+        let server = MockServer::start().await;
+        let txid = Txid::from_bytes([0x44; 32]);
+
+        Mock::given(method("POST"))
+            .and(path("/tx"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let error = client(&server).broadcast(&[0x04], &txid).await.unwrap_err();
+        assert!(matches!(error, ChainError::Unavailable(_)));
+    }
+
+    #[tokio::test]
+    async fn mismatched_success_txid_is_rejected() {
+        let server = MockServer::start().await;
+        let expected = Txid::from_bytes([0x55; 32]);
+        let actual = hex::encode([0x56; 32]);
+
+        Mock::given(method("POST"))
+            .and(path("/tx"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(actual))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let error = client(&server)
+            .broadcast(&[0x05], &expected)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ChainError::Rejected(_)));
+    }
+
+    #[tokio::test]
+    async fn empty_transaction_is_rejected_without_a_request() {
+        let server = MockServer::start().await;
+        let txid = Txid::from_bytes([0x66; 32]);
+
+        let error = client(&server).broadcast(&[], &txid).await.unwrap_err();
+        assert!(matches!(error, ChainError::Rejected(_)));
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
 }

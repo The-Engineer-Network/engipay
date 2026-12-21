@@ -38,6 +38,9 @@ use thiserror::Error;
 use tracing::info;
 
 use super::Txid;
+use super::esplora::BitcoinEsploraClient;
+use super::utxo::UtxoWatcher;
+use crate::ChainError;
 
 /// Minimum output value (dust threshold) in satoshis.
 /// Outputs below this are uneconomical and should not be created.
@@ -74,6 +77,12 @@ pub enum BitcoinSenderError {
 
     #[error("broadcast failed: {0}")]
     BroadcastFailed(String),
+
+    #[error("Bitcoin broadcast endpoint is temporarily unavailable: {0}")]
+    BroadcastUnavailable(String),
+
+    #[error("Bitcoin transaction was rejected by the network: {0}")]
+    BroadcastRejected(String),
 
     #[error("RPC error: {0}")]
     RpcError(String),
@@ -363,12 +372,22 @@ impl SenderConfig {
 pub struct BitcoinWithdrawalSender<S: BitcoinSigner> {
     signer: S,
     config: SenderConfig,
+    esplora: BitcoinEsploraClient,
 }
 
 impl<S: BitcoinSigner> BitcoinWithdrawalSender<S> {
     /// Creates a new Bitcoin withdrawal sender with the given signer and config.
     pub fn new(signer: S, config: SenderConfig) -> Self {
-        Self { signer, config }
+        let esplora = BitcoinEsploraClient::new(
+            config.esplora_url.clone(),
+            UtxoWatcher::new(),
+            Vec::new(),
+        );
+        Self {
+            signer,
+            config,
+            esplora,
+        }
     }
 
     /// Builds, signs, and broadcasts a withdrawal transaction.
@@ -379,7 +398,7 @@ impl<S: BitcoinSigner> BitcoinWithdrawalSender<S> {
     /// 2. Selects coins using largest-first strategy
     /// 3. Calculates fee and change
     /// 4. Signs the transaction
-    /// 5. Broadcasts to the network (placeholder)
+    /// 5. Broadcasts the signed transaction through Esplora `POST /tx`.
     ///
     /// # Returns
     ///
@@ -389,7 +408,8 @@ impl<S: BitcoinSigner> BitcoinWithdrawalSender<S> {
     ///
     /// - [`BitcoinSenderError::MainnetRefused`] if the signer refuses mainnet
     /// - [`BitcoinSenderError::InsufficientFunds`] if UTXOs cannot cover amount + fee
-    /// - [`BitcoinSenderError::BroadcastFailed`] if the network rejects the transaction
+    /// - [`BitcoinSenderError::BroadcastRejected`] if the network rejects the transaction
+    /// - [`BitcoinSenderError::BroadcastUnavailable`] if Esplora cannot be reached
     pub async fn send_withdrawal(
         &self,
         request: &WithdrawalRequest,
@@ -410,27 +430,20 @@ impl<S: BitcoinSigner> BitcoinWithdrawalSender<S> {
             .sign_withdrawal(request, &selection, &self.config.change_address)
             .await?;
 
-        // 4. Broadcast via Esplora POST /tx
+        // 4. Broadcast through the shared Esplora client. Duplicate broadcasts
+        // are successful; transient node failures and permanent rejections
+        // remain distinguishable for safe retry handling.
         let txid_hex = hex::encode(prepared.txid.as_bytes());
-        let raw_hex = hex::encode(&prepared.raw_tx);
-        let broadcast_url = format!("{}/tx", self.config.esplora_url.trim_end_matches('/'));
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(20))
-            .build()
-            .map_err(|e| BitcoinSenderError::BroadcastFailed(e.to_string()))?;
-        let resp = http
-            .post(&broadcast_url)
-            .body(raw_hex)
-            .send()
+        self.esplora
+            .broadcast(&prepared.raw_tx, &prepared.txid)
             .await
-            .map_err(|e| BitcoinSenderError::BroadcastFailed(e.to_string()))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(BitcoinSenderError::BroadcastFailed(format!(
-                "esplora returned HTTP {status}: {body}"
-            )));
-        }
+            .map_err(|error| match error {
+                ChainError::Unavailable(reason) => {
+                    BitcoinSenderError::BroadcastUnavailable(reason)
+                }
+                ChainError::Rejected(reason) => BitcoinSenderError::BroadcastRejected(reason),
+                other => BitcoinSenderError::BroadcastUnavailable(other.to_string()),
+            })?;
         info!(
             txid = %txid_hex,
             amount = request.amount_sats,
@@ -661,7 +674,20 @@ mod tests {
             .unwrap()
             .with_utxos(utxos);
 
-        let config = SenderConfig::new("tb1qchange...".to_owned(), "https://blockstream.info/testnet/api".to_owned());
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let expected_txid = hex::encode(Txid::from_bytes([0xaa; 32]).as_bytes());
+        Mock::given(method("POST"))
+            .and(path("/tx"))
+            .and(body_string_contains("01000000"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(expected_txid))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let config = SenderConfig::new("tb1qchange...".to_owned(), server.uri());
         let sender = BitcoinWithdrawalSender::new(signer, config);
 
         let request = WithdrawalRequest::new(
