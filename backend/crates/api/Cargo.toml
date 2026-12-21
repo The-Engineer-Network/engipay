@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 engipay-core.workspace = true
 engipay-ledger = { workspace = true, features = ["postgres"] }
+engipay-chain.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 # Standard base64, used to encode the pagination cursor.
