@@ -8,6 +8,7 @@
  */
 export * from "./api-client.ts"
 import { apiRequest } from "./api.ts"
+import { apiPublicRequest } from "./api.ts"
 
 export interface TestTransactionFilters {
   kind?: string
@@ -63,4 +64,40 @@ export async function getEngiPayBalances(
 
   const data = await apiRequest<TestBalancesResponse>("/v1/balances")
   return data ?? { balances: [] }
+}
+
+export async function requestStellarChallenge(
+  account: string
+): Promise<{ transaction: string; network_passphrase: string }> {
+  const result = await apiPublicRequest<{
+    transaction: string
+    network_passphrase: string
+  }>("/v1/auth/stellar/challenge", {
+    method: "POST",
+    body: JSON.stringify({ account }),
+  })
+  if (!result) throw new Error("The API did not return a Stellar challenge.")
+  return result
+}
+
+export async function verifyStellarChallenge(input: {
+  account: string
+  transaction: string
+}): Promise<{ token: string; user_id: string }> {
+  const result = await apiPublicRequest<{ token: string; user_id: string }>(
+    "/v1/auth/stellar/verify",
+    { method: "POST", body: JSON.stringify(input) }
+  )
+  if (!result) throw new Error("The API did not return a session.")
+  return result
+}
+
+export async function recordPaymentRequestPayment(
+  requestId: string,
+  payment: Record<string, unknown>
+): Promise<void> {
+  await apiRequest(
+    `/v1/payment-requests/${encodeURIComponent(requestId)}/payments`,
+    { method: "POST", body: JSON.stringify(payment) }
+  )
 }

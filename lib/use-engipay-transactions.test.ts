@@ -6,7 +6,12 @@ import { register } from "node:module"
 import { after, afterEach, before, describe, it } from "node:test"
 import assert from "node:assert/strict"
 import type { EngiPayTransaction } from "./engipay-pagination.ts"
-import { installHookEnv, jsonResponse, waitFor } from "./test-hook-env.ts"
+import {
+  deferred,
+  installHookEnv,
+  jsonResponse,
+  waitFor,
+} from "./test-hook-env.ts"
 
 register("./test-engipay-hook-hooks.mjs", import.meta.url)
 
@@ -218,5 +223,22 @@ describe("useEngiPayTransactions", () => {
     assert.equal(view.current.isLoading, false)
     assert.equal(view.current.hasMore, false)
     view.unmount()
+  })
+
+  it("does not update transactions after unmounting during a request", async () => {
+    const response = deferred<Response>()
+    env = installHookEnv("session-token", () => response.promise)
+
+    const view = renderHook(() => useEngiPayTransactions())
+    assert.equal(view.current.isLoading, true)
+    await waitFor(() => env?.calls.length === 1)
+
+    view.unmount()
+    response.resolve(jsonResponse({ items: [transaction("late")], next_cursor: null }))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    assert.equal(view.current.isLoading, true)
+    assert.deepEqual(view.current.transactions, [])
+    assert.equal(view.current.error, null)
   })
 })
