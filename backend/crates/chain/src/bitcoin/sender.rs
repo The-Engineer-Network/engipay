@@ -781,7 +781,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/tx"))
             .and(body_string_contains("01000000"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(expected_txid_hex))
+            .respond_with(ResponseTemplate::new(200).set_body_string(expected_txid_hex.clone()))
             .expect(1)
             .mount(&server)
             .await;
