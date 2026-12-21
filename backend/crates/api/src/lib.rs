@@ -28,7 +28,7 @@ use crate::middleware::recovery::CatchPanicLayer;
 use crate::services::bank_name_check::{BankNameCheck, FakeBankNameCheck};
 use crate::services::destination_screen::{DestinationScreen, StaticBlockList};
 use crate::services::kyc_provider::{FakeKycProvider, KycProvider};
-use crate::services::price_source::{FakePriceSource, PriceSource};
+use crate::services::price_source::{FakePriceSource, FiatRateSource, PriceSource};
 use crate::services::receipts::ReceiptSigner;
 
 
@@ -44,6 +44,8 @@ pub struct AppState {
     pub rate_limiter: RateLimiter,
     /// Conversion price source (fake in dev/test, real oracle in production).
     pub price_source: Arc<dyn PriceSource>,
+    /// Fiat FX source for buy quotes in NGN, GHS and KES.
+    pub fiat_rate_source: Arc<FiatRateSource>,
     /// KYC provider (fake in dev/test, real partner in production).
     pub kyc_provider: Arc<dyn KycProvider>,
     /// Bank account name check (fake in dev/test, real partner in production).
@@ -69,12 +71,14 @@ impl AppState {
             config,
             rate_limiter,
             price_source: Arc::new(FakePriceSource),
+            fiat_rate_source: Arc::new(FiatRateSource::fake()),
             kyc_provider: Arc::new(FakeKycProvider),
             bank_name_check: Arc::new(FakeBankNameCheck),
             destination_screen: Arc::new(StaticBlockList::empty()),
             receipt_signer,
             fake_provider_names: vec![
                 "price_source (FakePriceSource)",
+                "fiat_rate_source (FakeFiatRateSource)",
                 "kyc_provider (FakeKycProvider)",
                 "bank_name_check (FakeBankNameCheck)",
             ],
@@ -177,9 +181,10 @@ mod tests {
     #[test]
     fn with_fakes_reports_all_three_fake_providers() {
         let state = AppState::with_fakes(None, Config::for_tests(), RateLimiter::new());
-        assert_eq!(state.fake_provider_names.len(), 3);
+        assert_eq!(state.fake_provider_names.len(), 4);
         let all = state.fake_provider_names.join(", ");
         assert!(all.contains("FakePriceSource"), "{all}");
+        assert!(all.contains("FakeFiatRateSource"), "{all}");
         assert!(all.contains("FakeKycProvider"), "{all}");
         assert!(all.contains("FakeBankNameCheck"), "{all}");
     }
