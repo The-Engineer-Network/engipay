@@ -179,7 +179,7 @@ mod tests {
     use crate::middleware::rate_limit::RateLimiter;
 
     #[test]
-    fn with_fakes_reports_all_three_fake_providers() {
+    fn with_fakes_reports_every_fake_provider() {
         let state = AppState::with_fakes(None, Config::for_tests(), RateLimiter::new());
         assert_eq!(state.fake_provider_names.len(), 4);
         let all = state.fake_provider_names.join(", ");
