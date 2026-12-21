@@ -17,8 +17,7 @@ use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-/// Terms the tests price with: ₦1,500 per USDC, 1% fee.
-const KOBO_PER_USDC: i128 = 150_000;
+/// Test fee: 1%.
 const FEE_BPS: u32 = 100;
 
 async fn setup() -> (axum::Router, sqlx::PgPool) {
@@ -29,7 +28,6 @@ async fn setup() -> (axum::Router, sqlx::PgPool) {
         .await
         .unwrap();
     let mut config = Config::for_tests();
-    config.buy_kobo_per_usdc = Some(KOBO_PER_USDC);
     config.buy_fee_bps = Some(FEE_BPS);
     let app = router(
         AppState::with_fakes(Some(pool.clone()), config.clone(), RateLimiter::new()),
