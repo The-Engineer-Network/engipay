@@ -1,19 +1,18 @@
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use engipay_core::{Asset, Money, UserId};
 use engipay_ledger::postgres::PostgresLedgerStore;
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use crate::AppState;
 use crate::error::ApiError;
 use crate::routes::auth::AuthUser;
 use crate::services::limits::check_velocity_limits;
 use crate::services::receipts::{Receipt, ReceiptKind, SignedReceipt};
-use crate::services::recipient::resolve_recipient;
+use crate::services::recipient::{self, RecipientError, resolve_recipient};
 
 /// A validated request to transfer funds between two EngiPay users.
 ///
@@ -22,8 +21,9 @@ use crate::services::recipient::resolve_recipient;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TransferRequest {
-    /// Recipient's user id (`uuid`). The sender is always the authenticated
-    /// caller, so a client cannot move money out of someone else's account.
+    /// Recipient tag, email, wallet address, or user ID. The sender is always
+    /// the authenticated caller, so a client cannot move money out of anyone
+    /// else's account.
     pub recipient: String,
     pub asset: Asset,
     pub amount: String,
@@ -31,6 +31,51 @@ pub struct TransferRequest {
     /// Optional note shown to the receiver, at most 140 characters.
     #[serde(default)]
     pub note: Option<String>,
+}
+
+#[derive(Debug)]
+enum TransferError {
+    Api(ApiError),
+    RateLimited,
+}
+
+impl From<ApiError> for TransferError {
+    fn from(error: ApiError) -> Self {
+        Self::Api(error)
+    }
+}
+
+impl IntoResponse for TransferError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Api(error) => error.into_response(),
+            Self::RateLimited => (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({
+                    "error": {
+                        "code": "rate_limited",
+                        "message": "recipient lookup rate limit exceeded"
+                    }
+                })),
+            )
+                .into_response(),
+        }
+    }
+}
+
+fn map_recipient_error(error: RecipientError) -> TransferError {
+    match error {
+        RecipientError::EmptyInput => TransferError::Api(ApiError::BadRequest(
+            "recipient identifier cannot be empty".into(),
+        )),
+        RecipientError::NotFound | RecipientError::Blocked => {
+            TransferError::Api(ApiError::BadRequest("recipient not found".into()))
+        }
+        RecipientError::RateLimited => TransferError::RateLimited,
+        RecipientError::Database(message) => TransferError::Api(ApiError::Internal(
+            anyhow::anyhow!("recipient lookup failed: {}", message),
+        )),
+    }
 }
 
 /// Validation failures for a [`TransferRequest`].
@@ -47,8 +92,10 @@ pub enum TransferRequestError {
 impl TransferRequest {
     /// Validate the request.
     pub fn validate(&self) -> Result<(), TransferRequestError> {
-        Uuid::parse_str(self.recipient.trim())
-            .map_err(|_| TransferRequestError::InvalidRecipient)?;
+        let recipient = self.recipient.trim();
+        if recipient.is_empty() || recipient == "@" {
+            return Err(TransferRequestError::InvalidRecipient);
+        }
 
         self.money().map(|_| ())?;
 
@@ -185,12 +232,15 @@ async fn create_transfer(
     State(state): State<AppState>,
     auth: AuthUser,
     Json(request): Json<TransferRequest>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<impl IntoResponse, TransferError> {
     request
         .validate()
         .map_err(|_| ApiError::BadRequest("invalid transfer request".to_string()))?;
 
     let sender = auth.user_id(state.config.jwt_secret.as_bytes())?;
+    recipient::check_lookup_rate_limit(sender.as_uuid())
+        .await
+        .map_err(map_recipient_error)?;
     let money = request
         .money()
         .map_err(|_| ApiError::BadRequest("invalid amount".to_string()))?;
@@ -203,32 +253,7 @@ async fn create_transfer(
     // Resolve recipient by tag (@alice), email, UUID, or wallet address
     let recipient = resolve_recipient(&pool, request.recipient.trim())
         .await
-        .map_err(|err| match err {
-            crate::services::recipient::RecipientError::EmptyInput => {
-                ApiError::BadRequest("recipient identifier cannot be empty".to_string())
-            }
-            crate::services::recipient::RecipientError::NotFound => {
-                ApiError::BadRequest("recipient not found".to_string())
-            }
-            crate::services::recipient::RecipientError::Database(msg) => {
-                ApiError::Internal(anyhow::anyhow!("recipient lookup failed: {}", msg))
-            }
-        })?;
-
-    let ledger = PostgresLedgerStore::new(pool.clone());
-
-    // Get recipient tag for receipt display
-    let recipient_tag: Option<String> =
-        sqlx::query_scalar("SELECT tag FROM user_profiles WHERE id = $1 LIMIT 1")
-            .bind(recipient)
-            .fetch_optional(&pool)
-            .await
-            .map_err(|e| {
-                ApiError::Internal(anyhow::anyhow!("failed to fetch recipient tag: {}", e))
-            })?
-            .flatten();
-
-    let recipient_tag = recipient_tag.unwrap_or_else(|| recipient.to_string());
+        .map_err(map_recipient_error)?;
 
     // Get user's tier for velocity limit check
     let tier: i32 = sqlx::query_scalar("SELECT COALESCE(tier, 0) FROM user_profiles WHERE id = $1")
@@ -251,6 +276,8 @@ async fn create_transfer(
     )
     .await?;
 
+    let ledger = PostgresLedgerStore::new(pool.clone());
+
     // The idempotency reference is the caller-supplied `reference`, so a retry
     // of the same request replays instead of double-spending.
     let receipt = ledger
@@ -262,6 +289,18 @@ async fn create_transfer(
         )
         .await
         .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+
+    // Reveal the recipient tag only in the response to a confirmed transfer.
+    let recipient_tag: Option<String> =
+        sqlx::query_scalar("SELECT tag FROM user_profiles WHERE id = $1 LIMIT 1")
+            .bind(recipient)
+            .fetch_optional(&pool)
+            .await
+            .map_err(|e| {
+                ApiError::Internal(anyhow::anyhow!("failed to fetch recipient tag: {}", e))
+            })?
+            .flatten();
+    let recipient_tag = recipient_tag.unwrap_or_else(|| recipient.to_string());
 
     let created_at = now_iso8601();
     let sender_tag = sender.as_uuid().to_string();
@@ -405,9 +444,32 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_uuid_recipient() {
-        let req = request("alice", "100", "ref-1");
-        assert_eq!(req.validate(), Err(TransferRequestError::InvalidRecipient));
+    fn accepts_email_recipient() {
+        let req = request("alice@example.com", "100", "ref-1");
+        assert_eq!(req.validate(), Ok(()));
+    }
+
+    #[test]
+    fn accepts_tag_recipient() {
+        let req = request("@alice", "100", "ref-1");
+        assert_eq!(req.validate(), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn unknown_and_blocked_recipients_have_the_same_response() {
+        use axum::body::to_bytes;
+
+        let unknown = map_recipient_error(RecipientError::NotFound).into_response();
+        let blocked = map_recipient_error(RecipientError::Blocked).into_response();
+        assert_eq!(unknown.status(), blocked.status());
+
+        let unknown_body = to_bytes(unknown.into_body(), usize::MAX)
+            .await
+            .expect("unknown response body");
+        let blocked_body = to_bytes(blocked.into_body(), usize::MAX)
+            .await
+            .expect("blocked response body");
+        assert_eq!(unknown_body, blocked_body);
     }
 
     #[test]
