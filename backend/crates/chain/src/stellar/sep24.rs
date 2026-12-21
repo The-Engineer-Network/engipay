@@ -67,7 +67,7 @@ pub struct InteractiveResponse {
 }
 
 /// Transaction status from SEP-24.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TransactionStatus {
     /// Deposit/withdrawal created but user hasn't completed interactive flow
@@ -104,6 +104,29 @@ pub struct TransactionInfo {
     pub completed_at: Option<String>,
     pub stellar_transaction_id: Option<String>,
     pub external_transaction_id: Option<String>,
+}
+
+impl TransactionStatus {
+    /// The `anchor_transactions.status` value this SEP-24 status maps to.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Incomplete => "incomplete",
+            Self::PendingUserTransferStart => "pending_user_transfer_start",
+            Self::PendingAnchor => "pending_anchor",
+            Self::PendingStellar => "pending_stellar",
+            Self::PendingExternal => "pending_external",
+            Self::PendingUser => "pending_user",
+            Self::Completed => "completed",
+            Self::Expired => "expired",
+            Self::Error => "error",
+        }
+    }
+
+    /// Whether the anchor considers the transaction finished: once final, no
+    /// further status polls are needed for it.
+    pub const fn is_final(self) -> bool {
+        matches!(self, Self::Completed | Self::Expired | Self::Error)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -517,5 +540,27 @@ mod tests {
         };
         assert_eq!(session.sep24_id, "anchor-issued-123");
         assert_ne!(session.sep24_id, "sep24_dep_local");
+    #[test]
+    fn every_sep24_status_maps_to_its_anchor_transactions_value() {
+        for (json, stored, final_state) in [
+            ("incomplete", "incomplete", false),
+            (
+                "pending_user_transfer_start",
+                "pending_user_transfer_start",
+                false,
+            ),
+            ("pending_anchor", "pending_anchor", false),
+            ("pending_stellar", "pending_stellar", false),
+            ("pending_external", "pending_external", false),
+            ("pending_user", "pending_user", false),
+            ("completed", "completed", true),
+            ("expired", "expired", true),
+            ("error", "error", true),
+        ] {
+            let status: TransactionStatus = serde_json::from_value(serde_json::json!(json))
+                .unwrap_or_else(|_| panic!("status {json} must deserialize"));
+            assert_eq!(status.as_str(), stored, "status {json}");
+            assert_eq!(status.is_final(), final_state, "status {json}");
+        }
     }
 }
