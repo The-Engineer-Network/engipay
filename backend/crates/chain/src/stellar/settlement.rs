@@ -137,6 +137,7 @@ pub async fn settle_confirmed<W: WithdrawalStore, L: HoldLedger>(
                 StatusUpdate {
                     tx_hash: None,
                     confirmed_ledger: Some(ledger_seq),
+                actual_network_fee: None,
                 },
             )
             .await?;
@@ -186,6 +187,7 @@ pub async fn fail_withdrawal<W: WithdrawalStore, L: HoldLedger>(
             StatusUpdate {
                 tx_hash,
                 confirmed_ledger: None,
+                actual_network_fee: None,
             },
         )
         .await?;
@@ -423,6 +425,7 @@ mod tests {
                 StatusUpdate {
                     tx_hash: None,
                     confirmed_ledger: Some(10),
+                actual_network_fee: None,
                 },
             )
             .await
