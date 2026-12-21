@@ -501,6 +501,12 @@ fn xdr_asset(asset: Asset, network: StellarNetwork) -> Result<stellar_xdr::Asset
                 network.usdc_issuer(),
             )?))),
         })),
+        Asset::Eurc => Ok(stellar_xdr::Asset::CreditAlphanum4(AlphaNum4 {
+            asset_code: AssetCode4(*b"EURC"),
+            issuer: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(raw_key(
+                network.eurc_issuer(),
+            )?))),
+        })),
         other => Err(PaymentError::UnsupportedAsset(other)),
     }
 }

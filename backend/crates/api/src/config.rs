@@ -54,6 +54,9 @@ pub struct Config {
     /// routes such as settling holds (`INTERNAL_API_TOKEN`). When unset those
     /// routes reject every request.
     pub internal_api_token: Option<String>,
+    /// Feature flag controlling whether Circle's EURC is enabled (`EURC_ENABLED`).
+    /// Defaults to `false` until treasury is ready.
+    pub eurc_enabled: bool,
 }
 
 /// Default withdrawal review threshold: 100 USDC, in minor units.
@@ -211,6 +214,8 @@ impl Config {
                 .ok()
                 .filter(|token| !token.trim().is_empty())
                 .map(|token| token.trim().to_owned()),
+            eurc_enabled: env::var("EURC_ENABLED")
+                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("true") || v.trim() == "1"),
         })
     }
 
@@ -244,6 +249,7 @@ impl Config {
             withdrawal_review_threshold_minor: DEFAULT_REVIEW_THRESHOLD_MINOR,
             production_mode: false,
             internal_api_token: Some("test-internal-token-do-not-use-in-production".to_owned()),
+            eurc_enabled: false,
         }
     }
 }

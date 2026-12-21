@@ -123,7 +123,11 @@ export default function SendPage() {
     <div className="mx-auto max-w-lg">
       <PageHeader
         title="Send"
-        description="Send ETH or USDC on Base, or XLM or USDC on Stellar, to any wallet address."
+        description={
+          process.env.NEXT_PUBLIC_EURC_ENABLED === "true"
+            ? "Send ETH, USDC, or EURC on Base, or XLM, USDC, or EURC on Stellar, to any wallet address."
+            : "Send ETH or USDC on Base, or XLM or USDC on Stellar, to any wallet address."
+        }
       />
 
       <Suspense fallback={<div className="h-80 animate-pulse rounded-lg border border-border bg-card" />}>

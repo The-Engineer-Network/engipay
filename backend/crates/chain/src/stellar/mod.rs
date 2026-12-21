@@ -56,6 +56,8 @@ pub struct StellarConfig {
     pub rpc_url: String,
     /// The custody account deposits arrive in, `G...`.
     pub custody_account: String,
+    /// Feature flag controlling whether Circle's EURC is enabled.
+    pub eurc_enabled: bool,
 }
 
 impl StellarConfig {
@@ -89,11 +91,18 @@ impl StellarConfig {
                     .trim_end_matches('/')
                     .to_owned(),
                 custody_account: account,
+                eurc_enabled: false,
             }),
             _ => Err(ChainError::Config(
                 "the Stellar custody account must be a plain G... address".to_owned(),
             )),
         }
+    }
+
+    /// Enables or disables EURC support on this Stellar client.
+    pub fn with_eurc_enabled(mut self, enabled: bool) -> Self {
+        self.eurc_enabled = enabled;
+        self
     }
 }
 
@@ -232,6 +241,14 @@ impl StellarClient {
                             == Some(self.config.network.usdc_issuer()) =>
                 {
                     out.push((Asset::Usdc, i128::from(stroops)));
+                }
+                "credit_alphanum4"
+                    if self.config.eurc_enabled
+                        && bal.asset_code.as_deref() == Some("EURC")
+                        && bal.asset_issuer.as_deref()
+                            == Some(self.config.network.eurc_issuer()) =>
+                {
+                    out.push((Asset::Eurc, i128::from(stroops)));
                 }
                 _ => {}
             }
@@ -508,11 +525,12 @@ impl ChainClient for StellarClient {
                     }
                 }
 
-                match horizon::deposit_from_record(
+                match horizon::deposit_from_record_with_eurc(
                     &record_with_tx,
                     &self.config.custody_account,
                     self.config.network,
                     latest,
+                    self.config.eurc_enabled,
                 ) {
                     Ok(deposit) => deposits.push(deposit),
                     Err(horizon::Skipped::NotIncoming) => {}
@@ -560,13 +578,14 @@ impl ChainClient for StellarClient {
         // so we poll the Stellar RPC `getEvents` endpoint in parallel.
         // If the RPC is unreachable we log a warning but still return the
         // Horizon deposits — partial data is better than a hard failure.
-        match soroban::soroban_deposits_since(
+        match soroban::soroban_deposits_since_with_eurc(
             &self.http,
             &self.config.rpc_url,
             self.config.network,
             &self.config.custody_account,
             height,
             latest,
+            self.config.eurc_enabled,
         )
         .await
         {

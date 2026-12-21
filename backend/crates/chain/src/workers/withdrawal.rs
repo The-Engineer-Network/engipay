@@ -329,7 +329,9 @@ impl StellarWithdrawalSender {
     }
 
     async fn send_stellar(&self, withdrawal: &PendingWithdrawal) -> DispatchOutcome {
-        if !matches!(withdrawal.money.asset, Asset::Xlm | Asset::Usdc) {
+        let supported = matches!(withdrawal.money.asset, Asset::Xlm | Asset::Usdc)
+            || (withdrawal.money.asset == Asset::Eurc && self.client.config().eurc_enabled);
+        if !supported {
             return DispatchOutcome::Rejected {
                 reason: format!("{} cannot be sent on Stellar", withdrawal.money.asset),
             };

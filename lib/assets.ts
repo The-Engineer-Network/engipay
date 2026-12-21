@@ -22,7 +22,7 @@ export const DISPLAY_ASSETS: DisplayAsset[] = [
     sendable: true,
   },
   ...TRACKED_TOKENS.map((token): DisplayAsset => {
-    const alsoOnStellar = token.symbol === "USDC"
+    const alsoOnStellar = token.symbol === "USDC" || token.symbol === "EURC"
     return {
       symbol: token.symbol,
       name: alsoOnStellar ? `${token.name} on Base and Stellar` : `${token.name} on Base`,

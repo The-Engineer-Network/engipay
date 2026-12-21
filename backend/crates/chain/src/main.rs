@@ -137,6 +137,11 @@ async fn serve() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn eurc_enabled() -> bool {
+    env::var("EURC_ENABLED")
+        .is_ok_and(|value| value.trim().eq_ignore_ascii_case("true") || value.trim() == "1")
+}
+
 fn stellar_client() -> anyhow::Result<Option<StellarClient>> {
     let Ok(custody) = env::var("STELLAR_CUSTODY_ACCOUNT") else {
         return Ok(None);
@@ -150,7 +155,8 @@ fn stellar_client() -> anyhow::Result<Option<StellarClient>> {
         env::var("STELLAR_HORIZON_URL").ok(),
         env::var("STELLAR_RPC_URL").ok(),
         &custody,
-    )?;
+    )?
+    .with_eurc_enabled(eurc_enabled());
     Ok(Some(StellarClient::new(config)?))
 }
 
@@ -348,6 +354,7 @@ async fn watch() -> anyhow::Result<()> {
             .collect();
         match BaseClient::new(BaseNetwork::Base, base_rpc, &custody_addrs) {
             Ok(base_client) => {
+                let base_client = base_client.with_eurc_enabled(eurc_enabled());
                 let base_cfg = ChainWatch {
                     chain_key: engipay_chain::evm::BASE_CHAIN_KEY,
                     network: "base".to_owned(),

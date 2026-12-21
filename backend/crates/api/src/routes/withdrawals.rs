@@ -162,6 +162,9 @@ pub async fn create_withdrawal(
     // Validate the requested asset/chain pair and the destination for that
     // chain before any hold is placed.
     let (asset, chain) = parse_asset_chain(&payload.asset, &payload.chain)?;
+    if asset == Asset::Eurc && !state.config.eurc_enabled {
+        return Err(ApiError::BadRequest("EURC is not enabled".to_string()));
+    }
     validate_destination_for_chain(&payload.destination, chain)?;
 
     // Screen the destination against the block list *before* any hold is

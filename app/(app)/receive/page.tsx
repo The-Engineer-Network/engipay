@@ -20,7 +20,7 @@ import { useWallet } from "@/contexts/WalletContext"
 import { useStellarWallet } from "@/contexts/StellarWalletContext"
 import { TRACKED_TOKENS } from "@/lib/tokens"
 import { activeChain } from "@/lib/wagmi"
-import { stellarNetwork } from "@/lib/stellar"
+import { EURC_ENABLED, stellarNetwork } from "@/lib/stellar"
 import { STELLAR_AMOUNT, buildPaymentUri, shortenAddress } from "@/lib/payment-uri"
 import { NetworkTabs, networkPanelId, networkTabId } from "@/components/app/NetworkTabs"
 import { cn } from "@/lib/utils"
@@ -128,8 +128,13 @@ export default function ReceivePage() {
         chain: "stellar",
         address,
         amount: requested,
-        asset: asset === "USDC" ? "USDC" : "XLM",
-        assetIssuer: asset === "USDC" ? stellarNetwork.usdcIssuer : undefined,
+        asset: asset === "USDC" ? "USDC" : asset === "EURC" ? "EURC" : "XLM",
+        assetIssuer:
+          asset === "USDC"
+            ? stellarNetwork.usdcIssuer
+            : asset === "EURC"
+              ? stellarNetwork.eurcIssuer
+              : undefined,
       })
     }
     return buildPaymentUri({
@@ -325,7 +330,10 @@ export default function ReceivePage() {
                               </SelectItem>
                             ))}
                           {network === "stellar" && (
-                            <SelectItem value="USDC">USDC</SelectItem>
+                            <>
+                              <SelectItem value="USDC">USDC</SelectItem>
+                              {EURC_ENABLED && <SelectItem value="EURC">EURC</SelectItem>}
+                            </>
                           )}
                         </SelectContent>
                       </Select>

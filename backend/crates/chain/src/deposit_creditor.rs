@@ -587,6 +587,48 @@ mod tests {
     }
 
     #[test]
+    fn eurc_deposit_preserves_exact_minor_units() {
+        let uuid = Uuid::new_v4();
+        let custody = stellar_strkey::ed25519::PublicKey([1; 32])
+            .to_string()
+            .as_str()
+            .to_owned();
+        let address = engipay_core::stellar::muxed_deposit_address(&custody, 31).unwrap();
+        // Stellar EURC (7 decimals) is credited without scaling loss.
+        let stellar_eurc = ObservedDeposit {
+            money: Money::from_network_units(Asset::Eurc, engipay_core::Chain::Stellar, 123_456_789)
+                .unwrap(),
+            address: address.clone(),
+            reference: "stellar:tx_eurc:31".to_owned(),
+            confirmations: 1,
+        };
+        let resolver = FakeResolver::default().with(31, uuid);
+        let mut ledger = FakeLedger::default().will_succeed("stellar:tx_eurc:31", false);
+        assert_eq!(
+            run(&stellar_eurc, &resolver, &mut ledger).0,
+            FakeOutcome::Credited
+        );
+        assert_eq!(ledger.calls[0].1.asset, Asset::Eurc);
+        assert_eq!(ledger.calls[0].1.minor, 123_456_789_i128);
+
+        // Base EURC (6 decimals) scales 10x into 7-decimal ledger units verbatim.
+        let base_eurc = ObservedDeposit {
+            money: Money::from_network_units(Asset::Eurc, engipay_core::Chain::Base, 2_500_000)
+                .unwrap(),
+            address,
+            reference: "base:0xdeadbeef:1".to_owned(),
+            confirmations: 1,
+        };
+        let mut base_ledger = FakeLedger::default().will_succeed("base:0xdeadbeef:1", false);
+        assert_eq!(
+            run(&base_eurc, &resolver, &mut base_ledger).0,
+            FakeOutcome::Credited
+        );
+        assert_eq!(base_ledger.calls[0].1.asset, Asset::Eurc);
+        assert_eq!(base_ledger.calls[0].1.minor, 25_000_000_i128);
+    }
+
+    #[test]
     fn independent_deposits_do_not_interfere() {
         let uuid_a = Uuid::new_v4();
         let dep_a = muxed_deposit(101, "stellar:tx_a:1");

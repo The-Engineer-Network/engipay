@@ -79,12 +79,15 @@ export async function buildStellarPayment(input: StellarPaymentInput): Promise<B
   if (input.asset === "USDC" && (held.usdc === null || amount > toStroops(held.usdc))) {
     throw new Error(`Not enough USDC. You have ${held.usdc ?? "0"}.`)
   }
+  if (input.asset === "EURC" && (held.eurc === null || amount > toStroops(held.eurc))) {
+    throw new Error(`Not enough EURC. You have ${held.eurc ?? "0"}.`)
+  }
 
   let operation
   let createsAccount = false
   if (!recipient) {
     if (input.asset !== "XLM") {
-      throw new Error("The recipient's Stellar account does not exist yet, so it cannot receive USDC.")
+      throw new Error(`The recipient's Stellar account does not exist yet, so it cannot receive ${input.asset}.`)
     }
     if (destination.startsWith("M")) {
       throw new Error("That muxed address belongs to an account that does not exist yet.")
@@ -98,10 +101,17 @@ export async function buildStellarPayment(input: StellarPaymentInput): Promise<B
     if (input.asset === "USDC" && balancesFromAccount(recipient).usdc === null) {
       throw new Error("The recipient cannot receive USDC yet. They need to add USDC to their Stellar wallet first.")
     }
+    if (input.asset === "EURC" && balancesFromAccount(recipient).eurc === null) {
+      throw new Error("The recipient cannot receive EURC yet. They need to add EURC to their Stellar wallet first.")
+    }
     operation = Operation.payment({
       destination,
       asset:
-        input.asset === "XLM" ? Asset.native() : new Asset("USDC", stellarNetwork.usdcIssuer),
+        input.asset === "XLM"
+          ? Asset.native()
+          : input.asset === "EURC"
+            ? new Asset("EURC", stellarNetwork.eurcIssuer)
+            : new Asset("USDC", stellarNetwork.usdcIssuer),
       amount: input.amount,
     })
   }

@@ -16,7 +16,7 @@ import {
   isStellarSecretKey,
   type StellarMemo,
 } from "@/lib/payment-uri"
-import { type StellarAssetCode, stellarNetwork, stellarTransactionUrl } from "@/lib/stellar"
+import { EURC_ENABLED, type StellarAssetCode, stellarNetwork, stellarTransactionUrl } from "@/lib/stellar"
 import { broadcastPosPayment } from "@/lib/pos"
 import { cn } from "@/lib/utils"
 import { SendStatusAnnouncement } from "@/components/payments/SendStatusAnnouncement"
@@ -25,6 +25,7 @@ import { getSendStatusAnnouncement, type SendPhase } from "@/lib/sendStatus"
 const ASSETS: { code: StellarAssetCode; icon: string }[] = [
   { code: "XLM", icon: "\u{2728}" },
   { code: "USDC", icon: "\u{1F4B5}" },
+  ...(EURC_ENABLED ? [{ code: "EURC" as const, icon: "\u{1F4B6}" }] : []),
 ]
 
 interface StellarSendPaymentProps {
@@ -46,7 +47,9 @@ export function StellarSendPayment({
 
   const [recipient, setRecipient] = useState(initialRecipient)
   const [amount, setAmount] = useState(initialAmount)
-  const [asset, setAsset] = useState<StellarAssetCode>(initialAsset === "USDC" ? "USDC" : "XLM")
+  const [asset, setAsset] = useState<StellarAssetCode>(
+    initialAsset === "USDC" ? "USDC" : EURC_ENABLED && initialAsset === "EURC" ? "EURC" : "XLM"
+  )
   const [memoType, setMemoType] = useState<StellarMemo["type"]>(initialMemo?.type ?? "text")
   const [memo, setMemo] = useState(initialMemo?.value ?? "")
   const [isSending, setIsSending] = useState(false)
@@ -76,7 +79,11 @@ export function StellarSendPayment({
       : new TextEncoder().encode(memo).length <= 28)
 
   const available =
-    asset === "XLM" ? balances?.xlmSpendable : balances?.usdc ?? (balances?.funded ? "0" : undefined)
+    asset === "XLM"
+      ? balances?.xlmSpendable
+      : asset === "EURC"
+        ? balances?.eurc ?? (balances?.funded ? "0" : undefined)
+        : balances?.usdc ?? (balances?.funded ? "0" : undefined)
 
   const pasteAddress = async () => {
     try {
@@ -238,6 +245,11 @@ export function StellarSendPayment({
         {asset === "USDC" && balances?.funded && balances.usdc === null && (
           <p className="text-sm text-muted-foreground">
             Your Stellar account has not added USDC yet, so it holds none. Add USDC in your Stellar wallet to receive it.
+          </p>
+        )}
+        {asset === "EURC" && balances?.funded && balances.eurc === null && (
+          <p className="text-sm text-muted-foreground">
+            Your Stellar account has not added EURC yet, so it holds none. Add EURC in your Stellar wallet to receive it.
           </p>
         )}
       </div>

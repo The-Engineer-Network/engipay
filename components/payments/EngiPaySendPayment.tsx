@@ -18,8 +18,11 @@ import { SendStatusAnnouncement } from "@/components/payments/SendStatusAnnounce
 import { getSendStatusAnnouncement, type SendPhase } from "@/lib/sendStatus"
 import { getMe } from "@/lib/api-client"
 
-const CUSTODIAL_ASSETS = ["USDC", "ETH", "XLM", "BTC"] as const
-type CustodialAsset = (typeof CUSTODIAL_ASSETS)[number]
+const EURC_ENABLED = process.env.NEXT_PUBLIC_EURC_ENABLED === "true"
+const CUSTODIAL_ASSETS = EURC_ENABLED
+  ? (["USDC", "EURC", "ETH", "XLM", "BTC"] as const)
+  : (["USDC", "ETH", "XLM", "BTC"] as const)
+type CustodialAsset = "USDC" | "EURC" | "ETH" | "XLM" | "BTC"
 
 interface EngiPaySendPaymentProps {
   initialRecipient?: string
@@ -50,7 +53,7 @@ export function EngiPaySendPayment({
   const [amount, setAmount] = useState(initialAmount)
   const [note, setNote] = useState("")
   const [asset, setAsset] = useState<CustodialAsset>(
-    CUSTODIAL_ASSETS.includes(initialAsset as CustodialAsset)
+    (CUSTODIAL_ASSETS as readonly string[]).includes(initialAsset)
       ? (initialAsset as CustodialAsset)
       : "USDC"
   )

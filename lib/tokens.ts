@@ -9,8 +9,10 @@ export interface TrackedToken {
   icon: string;
 }
 
+export const EURC_ENABLED = process.env.NEXT_PUBLIC_EURC_ENABLED === "true";
+
 /** ERC20 tokens shown on the dashboard, per chain. */
-const TOKENS_BY_CHAIN: Record<number, TrackedToken[]> = {
+const BASE_TOKENS_BY_CHAIN: Record<number, TrackedToken[]> = {
   [base.id]: [
     {
       symbol: "USDC",
@@ -31,10 +33,31 @@ const TOKENS_BY_CHAIN: Record<number, TrackedToken[]> = {
   ],
 };
 
+/** Optional EURC entries, gated by NEXT_PUBLIC_EURC_ENABLED until treasury is ready. */
+const EURC_BY_CHAIN: Record<number, TrackedToken> = {
+  [base.id]: {
+    symbol: "EURC",
+    name: "Euro Coin",
+    address: "0x60a3E35Cc302bFA44Cb288Bc5a4F316Fdb1adb42",
+    decimals: 6,
+    icon: "\u{1F4B6}",
+  },
+  [baseSepolia.id]: {
+    symbol: "EURC",
+    name: "Euro Coin",
+    address: "0x808456652fdb597867f38412077A9182bf77359F",
+    decimals: 6,
+    icon: "\u{1F4B6}",
+  },
+};
+
 const CHAIN_ID =
   process.env.NEXT_PUBLIC_CHAIN_ENV === "mainnet" ? base.id : baseSepolia.id;
 
-export const TRACKED_TOKENS: TrackedToken[] = TOKENS_BY_CHAIN[CHAIN_ID] ?? [];
+export const TRACKED_TOKENS: TrackedToken[] = [
+  ...(BASE_TOKENS_BY_CHAIN[CHAIN_ID] ?? []),
+  ...(EURC_ENABLED && EURC_BY_CHAIN[CHAIN_ID] ? [EURC_BY_CHAIN[CHAIN_ID]] : []),
+];
 
 export const ERC20_ABI = [
   {

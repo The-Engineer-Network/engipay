@@ -287,4 +287,37 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn base_eurc_six_decimals_scale_to_seven_decimal_ledger_units() {
+        let one = Money::from_network_units(Asset::Eurc, Chain::Base, 1_000_000).unwrap();
+        assert_eq!(one.minor, 10_000_000);
+        assert_eq!(one, Money::parse(Asset::Eurc, "1").unwrap());
+
+        let dust = Money::from_network_units(Asset::Eurc, Chain::Base, 1).unwrap();
+        assert_eq!(dust.minor, 10);
+
+        for units in [0i128, 1, 10, 999_999, 1_000_000, 123_456_789] {
+            let money = Money::from_network_units(Asset::Eurc, Chain::Base, units).unwrap();
+            assert_eq!(money.to_network_units(Chain::Base), Ok(units));
+        }
+    }
+
+    #[test]
+    fn stellar_eurc_seven_decimals_preserve_exact_units() {
+        let dust = Money::from_network_units(Asset::Eurc, Chain::Stellar, 1).unwrap();
+        assert_eq!(dust.minor, 1);
+        assert_eq!(dust.to_network_units(Chain::Stellar), Ok(1));
+
+        let amount = Money::parse(Asset::Eurc, "12.3456789").unwrap();
+        assert_eq!(amount.minor, 123_456_789);
+        assert_eq!(amount.to_network_units(Chain::Stellar), Ok(123_456_789));
+        assert_eq!(
+            amount.to_network_units(Chain::Base),
+            Err(MoneyError::NotRepresentable {
+                asset: Asset::Eurc,
+                chain: Chain::Base,
+            })
+        );
+    }
 }

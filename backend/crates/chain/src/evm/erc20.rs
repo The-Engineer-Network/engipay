@@ -45,6 +45,14 @@ impl BaseNetwork {
             BaseNetwork::Sepolia => "0x036cbd53842c5426634e7929541ec2318f3dcf7e",
         }
     }
+
+    /// Circle's native EURC, lowercased. Any other `Transfer` emitter is ignored.
+    pub const fn eurc_contract(self) -> &'static str {
+        match self {
+            BaseNetwork::Mainnet => "0x60a3e35cc302bfa44cb288bc5a4f316fdb1adb42",
+            BaseNetwork::Sepolia => "0x808456652fdb597867f38412077a9182bf77359f",
+        }
+    }
 }
 
 /// One entry of `eth_getLogs`.
@@ -70,12 +78,29 @@ pub fn transfer_filter(
     to_block: u64,
     deposit_addresses: &HashSet<String>,
 ) -> Value {
+    transfer_filter_with_eurc(network, from_block, to_block, deposit_addresses, false)
+}
+
+/// Like [`transfer_filter`], also including Circle's EURC contract when
+/// `eurc_enabled` is true.
+pub fn transfer_filter_with_eurc(
+    network: BaseNetwork,
+    from_block: u64,
+    to_block: u64,
+    deposit_addresses: &HashSet<String>,
+    eurc_enabled: bool,
+) -> Value {
     let to_topics: Vec<String> = deposit_addresses
         .iter()
         .map(|a| format!("0x{:0>64}", a.trim_start_matches("0x")))
         .collect();
+    let address = if eurc_enabled {
+        json!([network.usdc_contract(), network.eurc_contract()])
+    } else {
+        json!(network.usdc_contract())
+    };
     json!([{
-        "address": network.usdc_contract(),
+        "address": address,
         "fromBlock": format!("{from_block:#x}"),
         "toBlock": format!("{to_block:#x}"),
         "topics": [TRANSFER_TOPIC, Value::Null, to_topics],
@@ -111,22 +136,36 @@ pub fn deposit_from_log(
     current_block: u64,
     deposit_addresses: &HashSet<String>,
 ) -> Result<ObservedDeposit, Skipped> {
+    deposit_from_log_with_eurc(log, network, current_block, deposit_addresses, false)
+}
+
+/// Like [`deposit_from_log`], also accepting Circle's EURC contract when
+/// `eurc_enabled` is true.
+pub fn deposit_from_log_with_eurc(
+    log: &Log,
+    network: BaseNetwork,
+    current_block: u64,
+    deposit_addresses: &HashSet<String>,
+    eurc_enabled: bool,
+) -> Result<ObservedDeposit, Skipped> {
     if log.removed {
         return Err(Skipped::NotIncoming);
     }
-    // The RPC filter asks for this contract, but the RPC is not trusted.
-    if normalize_address(&log.address).as_deref() != Some(network.usdc_contract()) {
-        return Err(Skipped::UnauthorizedContract(log.address.clone()));
-    }
+    // The RPC filter asks for canonical contracts, but the RPC is not trusted.
+    let asset = match normalize_address(&log.address).as_deref() {
+        Some(addr) if addr == network.usdc_contract() => Asset::Usdc,
+        Some(addr) if eurc_enabled && addr == network.eurc_contract() => Asset::Eurc,
+        _ => return Err(Skipped::UnauthorizedContract(log.address.clone())),
+    };
     let (to, units) = decode_transfer(log)?;
     if !deposit_addresses.contains(&to) || units <= 0 {
         return Err(Skipped::NotIncoming);
     }
     let block_number = parse_u64(&log.block_number).ok_or(Skipped::Malformed("block number"))?;
     let log_index = parse_u64(&log.log_index).ok_or(Skipped::Malformed("log index"))?;
-    // Base USDC has 6 decimals; the ledger stores USDC at 7. `from_network_units`
-    // applies the per-network precision table (no hand-rolled `* 10`).
-    let money = Money::from_network_units(Asset::Usdc, Chain::Base, units)
+    // Base USDC and EURC have 6 decimals; the ledger stores both at 7.
+    // `from_network_units` applies the per-network precision table.
+    let money = Money::from_network_units(asset, Chain::Base, units)
         .map_err(|_| Skipped::Malformed("value out of range"))?;
 
     Ok(ObservedDeposit {
@@ -147,17 +186,37 @@ pub fn deposits_from_logs(
     current_block: u64,
     deposit_addresses: &HashSet<String>,
 ) -> Vec<ObservedDeposit> {
+    deposits_from_logs_with_eurc(logs, network, current_block, deposit_addresses, false)
+}
+
+/// Like [`deposits_from_logs`], also accepting Circle's EURC contract when
+/// `eurc_enabled` is true.
+pub fn deposits_from_logs_with_eurc(
+    logs: &[Log],
+    network: BaseNetwork,
+    current_block: u64,
+    deposit_addresses: &HashSet<String>,
+    eurc_enabled: bool,
+) -> Vec<ObservedDeposit> {
     logs.iter()
-        .filter_map(|log| match deposit_from_log(log, network, current_block, deposit_addresses) {
-            Ok(deposit) => Some(deposit),
-            Err(Skipped::NotIncoming) => None,
-            Err(reason) => {
-                if reason.is_security_sensitive() {
-                    tracing::warn!(tx = %log.transaction_hash, ?reason, "Transfer from an unauthorized token contract discarded");
-                } else {
-                    tracing::warn!(tx = %log.transaction_hash, ?reason, "USDC transfer not credited");
+        .filter_map(|log| {
+            match deposit_from_log_with_eurc(
+                log,
+                network,
+                current_block,
+                deposit_addresses,
+                eurc_enabled,
+            ) {
+                Ok(deposit) => Some(deposit),
+                Err(Skipped::NotIncoming) => None,
+                Err(reason) => {
+                    if reason.is_security_sensitive() {
+                        tracing::warn!(tx = %log.transaction_hash, ?reason, "Transfer from an unauthorized token contract discarded");
+                    } else {
+                        tracing::warn!(tx = %log.transaction_hash, ?reason, "ERC-20 transfer not credited");
+                    }
+                    None
                 }
-                None
             }
         })
         .collect()
@@ -307,6 +366,56 @@ mod tests {
         assert_eq!(
             deposit_from_log(&zero, BaseNetwork::Mainnet, 200, &addresses()),
             Err(Skipped::NotIncoming)
+        );
+    }
+
+    #[test]
+    fn eurc_deposit_requires_flag_and_scales_six_to_seven_decimals() {
+        let mainnet_eurc = log("0x60a3E35Cc302bFA44Cb288Bc5a4F316Fdb1adb42");
+        assert!(matches!(
+            deposit_from_log_with_eurc(&mainnet_eurc, BaseNetwork::Mainnet, 110, &addresses(), false),
+            Err(Skipped::UnauthorizedContract(_))
+        ));
+        let deposit = deposit_from_log_with_eurc(
+            &mainnet_eurc,
+            BaseNetwork::Mainnet,
+            110,
+            &addresses(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(deposit.money, Money::from_minor(Asset::Eurc, 25_000_000));
+        assert_eq!(deposit.money.to_network_units(Chain::Base), Ok(2_500_000));
+
+        // Mainnet EURC must be rejected on Sepolia; Sepolia EURC accepted when enabled.
+        assert!(matches!(
+            deposit_from_log_with_eurc(&mainnet_eurc, BaseNetwork::Sepolia, 110, &addresses(), true),
+            Err(Skipped::UnauthorizedContract(_))
+        ));
+        let sepolia_eurc = log("0x808456652fdb597867f38412077A9182bf77359F");
+        let sepolia_deposit = deposit_from_log_with_eurc(
+            &sepolia_eurc,
+            BaseNetwork::Sepolia,
+            110,
+            &addresses(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(sepolia_deposit.money, Money::from_minor(Asset::Eurc, 25_000_000));
+    }
+
+    #[test]
+    fn transfer_filter_includes_eurc_only_when_enabled() {
+        let disabled = transfer_filter_with_eurc(BaseNetwork::Sepolia, 1, 10, &addresses(), false);
+        assert_eq!(disabled[0]["address"], BaseNetwork::Sepolia.usdc_contract());
+
+        let enabled = transfer_filter_with_eurc(BaseNetwork::Sepolia, 1, 10, &addresses(), true);
+        assert_eq!(
+            enabled[0]["address"],
+            json!([
+                BaseNetwork::Sepolia.usdc_contract(),
+                BaseNetwork::Sepolia.eurc_contract(),
+            ])
         );
     }
 }

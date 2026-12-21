@@ -8,11 +8,21 @@ interface AssetListProps {
   isLoading: boolean
 }
 
+const EURC_ENABLED = process.env.NEXT_PUBLIC_EURC_ENABLED === "true"
+
+function hasPositiveHeldAmount(held: unknown): boolean {
+  return typeof held === "string" ? /[1-9]/.test(held) : typeof held === "number" && held > 0
+}
+
 /**
  * Balances exactly as the chain reports them. No fiat column: prices need a
  * price feed we have not wired yet, and a made-up number is worse than none.
  */
 export function AssetList({ balances, isLoading }: AssetListProps) {
+  const visibleBalances = balances.filter(
+    (asset) => asset.symbol.toUpperCase() !== "EURC" || EURC_ENABLED
+  )
+
   if (isLoading) {
     return (
       <div className="space-y-2">
@@ -23,7 +33,7 @@ export function AssetList({ balances, isLoading }: AssetListProps) {
     )
   }
 
-  if (balances.length === 0) {
+  if (visibleBalances.length === 0) {
     return (
       <Card>
         <CardContent className="p-6 text-center">
@@ -37,7 +47,7 @@ export function AssetList({ balances, isLoading }: AssetListProps) {
 
   return (
     <ul className="space-y-2">
-      {balances.map((asset) => (
+      {visibleBalances.map((asset) => (
         <li key={`${asset.symbol}-${asset.name}`}>
           <Card className="transition-colors hover:border-primary/40">
             <CardContent className="flex items-center justify-between gap-4 p-4">
@@ -55,7 +65,7 @@ export function AssetList({ balances, isLoading }: AssetListProps) {
               </div>
               <div className="shrink-0 text-right">
                 <span className="block font-medium tabular-nums">{asset.balance}</span>
-                {"held" in asset && asset.held && Number(asset.held) > 0 ? (
+                {"held" in asset && hasPositiveHeldAmount(asset.held) ? (
                   <span className="block text-[11px] text-muted-foreground">
                     ({String(asset.held)} held)
                   </span>
