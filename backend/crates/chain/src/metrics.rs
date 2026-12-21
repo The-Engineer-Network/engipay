@@ -4,7 +4,19 @@
 //! loop can update them without holding a lock, and the `/metrics` handler
 //! reads them in a single pass.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
+
+static HOT_WALLET_BALANCES: LazyLock<Mutex<BTreeMap<(String, String), i128>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// Updates the latest on-chain hot-wallet balance in the asset's smallest unit.
+pub fn set_hot_wallet_balance(chain: &str, asset: &str, balance: i128) {
+    if let Ok(mut balances) = HOT_WALLET_BALANCES.lock() {
+        balances.insert((chain.to_owned(), asset.to_owned()), balance);
+    }
+}
 
 // ── HTTP request metrics ──────────────────────────────────────────────────────
 
