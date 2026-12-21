@@ -121,6 +121,20 @@ async fn wallet_sign_in_then_profile_and_tag() {
     assert_eq!(profile["tag"], Value::Null);
     assert_eq!(profile["tier"], 0);
     assert_eq!(profile["daily_limit"], "500 USDC");
+    assert_eq!(profile["email_notifications_enabled"], true);
+
+    // The preference can be changed without replacing the user's tag.
+    let (status, _) = send(
+        &app,
+        "PATCH",
+        "/v1/me",
+        Some(&token),
+        Some(json!({ "email_notifications_enabled": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, profile) = send(&app, "GET", "/v1/me", Some(&token), None).await;
+    assert_eq!(profile["email_notifications_enabled"], false);
 
     // A tag is saved, and the profile shows it without the @.
     let tag = format!("t{}", &Uuid::new_v4().simple().to_string()[..10]);

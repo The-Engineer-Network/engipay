@@ -29,7 +29,8 @@ pub fn routes() -> Router<AppState> {
 
 #[derive(Debug, Deserialize)]
 pub struct PatchMeRequest {
-    pub tag: String,
+    pub tag: Option<String>,
+    pub email_notifications_enabled: Option<bool>,
 }
 
 /// The signed-in user's profile. `tag` is stored without the leading `@`.
@@ -40,6 +41,7 @@ pub struct MeResponse {
     pub tag: Option<String>,
     pub tier: i32,
     pub daily_limit: String,
+    pub email_notifications_enabled: bool,
 }
 
 // ── Handlers ──────────────────────────────────────────────────────────────────
@@ -55,23 +57,25 @@ async fn get_me(
         .as_ref()
         .ok_or(ApiError::DatabaseUnavailable)?;
 
-    let (tag, tier): (Option<String>, i32) =
-        sqlx::query_as("SELECT tag, tier FROM user_profiles WHERE id = $1")
-            .bind(user_id.as_uuid())
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| ApiError::Internal(anyhow::anyhow!("failed to load profile: {}", e)))?
-            .ok_or(ApiError::NotFound)?;
+    let (tag, tier, email_notifications_enabled): (Option<String>, i32, bool) = sqlx::query_as(
+        "SELECT tag, tier, email_notifications_enabled FROM user_profiles WHERE id = $1",
+    )
+    .bind(user_id.as_uuid())
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| ApiError::Internal(anyhow::anyhow!("failed to load profile: {}", e)))?
+    .ok_or(ApiError::NotFound)?;
 
     let limit = limits::tier_daily_limit(tier, state.config.tier_0_daily_limit_minor);
     Ok(Json(MeResponse {
         tag,
         tier,
         daily_limit: limit.to_string(),
+        email_notifications_enabled,
     }))
 }
 
-/// PATCH /v1/me - set the caller's tag. Returns 409 if another user holds it.
+/// PATCH /v1/me - update the caller's tag or email notification preference.
 async fn patch_me(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -83,23 +87,43 @@ async fn patch_me(
         .as_ref()
         .ok_or(ApiError::DatabaseUnavailable)?;
 
-    let tag = req.tag.strip_prefix('@').unwrap_or(&req.tag);
-    validate_tag(tag).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    if req.tag.is_none() && req.email_notifications_enabled.is_none() {
+        return Err(ApiError::BadRequest(
+            "at least one profile field must be provided".to_owned(),
+        ));
+    }
 
-    let result = sqlx::query("UPDATE user_profiles SET tag = $2, updated_at = now() WHERE id = $1")
-        .bind(user_id.as_uuid())
-        .bind(tag)
-        .execute(pool)
-        .await;
+    let tag = req
+        .tag
+        .map(|value| {
+            let tag = value.strip_prefix('@').unwrap_or(&value).to_owned();
+            validate_tag(&tag).map(|()| tag)
+        })
+        .transpose()
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+
+    let result = sqlx::query(
+        "UPDATE user_profiles \
+         SET tag = COALESCE($2, tag), \
+             email_notifications_enabled = COALESCE($3, email_notifications_enabled), \
+             updated_at = now() \
+         WHERE id = $1",
+    )
+    .bind(user_id.as_uuid())
+    .bind(&tag)
+    .bind(req.email_notifications_enabled)
+    .execute(pool)
+    .await;
 
     match result {
         Ok(done) if done.rows_affected() == 0 => Err(ApiError::NotFound),
         Ok(_) => Ok(StatusCode::NO_CONTENT),
-        Err(sqlx::Error::Database(db)) if db.is_unique_violation() => {
+        Err(sqlx::Error::Database(db)) if db.is_unique_violation() && tag.is_some() => {
+            let tag = tag.as_deref().unwrap_or_default();
             Err(ApiError::Conflict(format!("@{tag} is already taken")))
         }
         Err(e) => Err(ApiError::Internal(anyhow::anyhow!(
-            "failed to save tag: {}",
+            "failed to save profile: {}",
             e
         ))),
     }

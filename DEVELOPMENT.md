@@ -73,6 +73,13 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
+The API sends deposit and withdrawal notifications through SMTP when
+`SMTP_HOST` and `SMTP_FROM` are configured. `SMTP_PORT` defaults to `587`;
+`SMTP_USERNAME` and `SMTP_PASSWORD` must be supplied together when the server
+requires authentication. Without SMTP settings, local non-production runs use
+a fake sender. Each outbox event is claimed before sending to prevent duplicate
+emails if the event is delivered more than once.
+
 Alternatively, with Docker:
 ```bash
 cd backend
