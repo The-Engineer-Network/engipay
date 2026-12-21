@@ -487,8 +487,10 @@ impl FiatProviderEndpoint {
                 (numerator, denominator, observed)
             }
             FiatProviderFormat::CurrencyApi => {
-                let value = body.get("usd")
-                    .and_then(|usd| usd.get(currency.code().to_ascii_lowercase()))
+                let currency_code = currency.code().to_ascii_lowercase();
+                let value = body
+                    .get("usd")
+                    .and_then(|usd| usd.get(currency_code.as_str()))
                     .ok_or(FiatRateError::InvalidResponse)?;
                 let (numerator, denominator) =
                     fiat_rate_decimal_ratio(value).ok_or(FiatRateError::InvalidResponse)?;
