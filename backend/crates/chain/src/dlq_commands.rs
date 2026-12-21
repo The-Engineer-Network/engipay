@@ -199,6 +199,7 @@ fn deserialize_payload(payload: &serde_json::Value) -> anyhow::Result<ObservedDe
     let asset = match p.asset.as_str() {
         "Xlm" => Asset::Xlm,
         "Usdc" => Asset::Usdc,
+        "Eurc" => Asset::Eurc,
         "Eth" => Asset::Eth,
         other => bail!("unknown asset {:?}", other),
     };

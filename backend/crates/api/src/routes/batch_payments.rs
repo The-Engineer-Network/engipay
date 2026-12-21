@@ -166,7 +166,7 @@ pub async fn upload_batch(
         let (asset, money) = validate_row(row, idx + 1)?;
         // Accumulate amount for threshold evaluation
         let normalized_minor = match asset {
-            Asset::Usdc => money.minor,
+            Asset::Usdc | Asset::Eurc => money.minor,
             Asset::Xlm => money.minor / 10, // Approximate normalization to 7 decimals
             Asset::Eth | Asset::Btc => APPROVAL_THRESHOLD + 1, // High value assets require approval above min
         };

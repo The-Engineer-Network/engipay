@@ -65,6 +65,15 @@ impl StellarNetwork {
         }
     }
 
+    /// Circle's EURC issuer. Only EURC from this exact account is EURC; any
+    /// other account can issue a token called "EURC".
+    pub const fn eurc_issuer(self) -> &'static str {
+        match self {
+            Self::Testnet => "GB3Q6QDZYTHWT7E5PVS3W7FUT5GVAFC5KSZFFLPU25GO7VTC3NM2ZTVO",
+            Self::Mainnet => "GDHU6WRG4IEQXM5NZ4BMPKOXHW76MZM4Y2IEMFDVXBSDP6SJY4ITNPP2",
+        }
+    }
+
     /// The deterministic Stellar Asset Contract (SAC) address for Circle's USDC
     /// on this network, returned as a `C...` strkey.
     ///
@@ -77,23 +86,33 @@ impl StellarNetwork {
     /// Only if the hard-coded issuer strings are invalid strkeys — which would
     /// be caught immediately by the test suite.
     pub fn usdc_contract_id(self) -> String {
-        let issuer_str = self.usdc_issuer();
-        let issuer_key = stellar_strkey::ed25519::PublicKey::from_string(issuer_str)
-            .expect("usdc_issuer() must always be a valid G... strkey");
+        self.sac_contract_id(*b"USDC", self.usdc_issuer())
+    }
 
-        // Build the USDC asset XDR: AlphaNum4 with code "USDC" and the issuer.
+    /// The deterministic Stellar Asset Contract (SAC) address for Circle's EURC
+    /// on this network, returned as a `C...` strkey.
+    ///
+    /// # Panics
+    /// Only if the hard-coded issuer strings are invalid strkeys — which would
+    /// be caught immediately by the test suite.
+    pub fn eurc_contract_id(self) -> String {
+        self.sac_contract_id(*b"EURC", self.eurc_issuer())
+    }
+
+    fn sac_contract_id(self, code: [u8; 4], issuer_str: &str) -> String {
+        let issuer_key = stellar_strkey::ed25519::PublicKey::from_string(issuer_str)
+            .expect("asset issuer must always be a valid G... strkey");
+
         let asset = stellar_xdr::Asset::CreditAlphanum4(AlphaNum4 {
-            asset_code: AssetCode4(*b"USDC"),
+            asset_code: AssetCode4(code),
             issuer: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(issuer_key.0))),
         });
 
-        // Build the HashIDPreimage::ContractId preimage.
         let preimage = HashIdPreimage::ContractId(HashIdPreimageContractId {
             network_id: Hash(self.network_id()),
             contract_id_preimage: ContractIdPreimage::Asset(asset),
         });
 
-        // XDR-encode and SHA-256 hash the preimage.
         let mut buf = Vec::new();
         preimage
             .write_xdr(&mut stellar_xdr::Limited::new(
@@ -103,7 +122,6 @@ impl StellarNetwork {
             .expect("preimage XDR encoding must not fail");
         let hash: [u8; 32] = Sha256::digest(&buf).into();
 
-        // Strkey-encode the 32-byte hash as a C... contract address.
         stellar_strkey::Contract(hash)
             .to_string()
             .as_str()
@@ -181,6 +199,28 @@ mod tests {
         assert!(
             contract_id.starts_with('C'),
             "must be a C... address, got {contract_id}"
+        );
+    }
+
+    #[test]
+    fn eurc_issuers_and_contract_ids_are_valid() {
+        for network in [StellarNetwork::Testnet, StellarNetwork::Mainnet] {
+            assert!(matches!(
+                engipay_core::stellar::parse_address(network.eurc_issuer()),
+                Ok(engipay_core::stellar::StellarAddress::Account(_))
+            ));
+            let contract_id = network.eurc_contract_id();
+            assert!(
+                contract_id.starts_with('C'),
+                "contract ID must start with C, got {contract_id}"
+            );
+            stellar_strkey::Contract::from_string(&contract_id)
+                .expect("EURC contract ID must be a valid C... strkey");
+            assert_ne!(contract_id, network.usdc_contract_id());
+        }
+        assert_ne!(
+            StellarNetwork::Testnet.eurc_contract_id(),
+            StellarNetwork::Mainnet.eurc_contract_id()
         );
     }
 }

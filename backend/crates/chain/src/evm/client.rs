@@ -23,7 +23,9 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use super::erc20::{BaseNetwork, Log, deposits_from_logs, transfer_filter};
+use super::erc20::{
+    BaseNetwork, Log, deposits_from_logs_with_eurc, transfer_filter_with_eurc,
+};
 use super::eth;
 use super::watcher::{BlockWatcher, FinalizedHeight};
 use crate::{ChainClient, ChainError, ObservedDeposit};
@@ -38,6 +40,8 @@ pub struct BaseClient {
     deposit_addresses: Arc<HashSet<String>>,
     /// Shared finalized height from the block watcher.
     finalized_height: Option<FinalizedHeight>,
+    /// Feature flag controlling whether Circle's EURC is enabled.
+    eurc_enabled: bool,
 }
 
 /// A JSON-RPC error object, e.g. `{"code": -32601, "message": "..."}`.
@@ -92,7 +96,19 @@ impl BaseClient {
             http,
             deposit_addresses: Arc::new(normalized?),
             finalized_height: None,
+            eurc_enabled: false,
         })
+    }
+
+    /// Enables or disables EURC support on this Base client.
+    pub fn with_eurc_enabled(mut self, enabled: bool) -> Self {
+        self.eurc_enabled = enabled;
+        self
+    }
+
+    /// Whether EURC support is enabled on this Base client.
+    pub const fn eurc_enabled(&self) -> bool {
+        self.eurc_enabled
     }
 
     /// Attaches a block watcher so `latest_height()` reads from the shared
@@ -168,6 +184,30 @@ impl BaseClient {
             let usdc_minor = u128::from_str_radix(usdc_hex.trim_start_matches("0x"), 16)
                 .map_err(|e| ChainError::Unavailable(format!("unexpected USDC balanceOf: {e}")))?;
             Self::add_custody_balance(&mut totals, Asset::Usdc, usdc_minor, "USDC")?;
+
+            if self.eurc_enabled {
+                let eurc_hex: String = self.rpc(
+                    "eth_call",
+                    serde_json::json!([{
+                        "to": self.network.eurc_contract(),
+                        "data": call_data,
+                    }, "latest"]),
+                ).await?;
+                let eurc_units = u128::from_str_radix(eurc_hex.trim_start_matches("0x"), 16)
+                    .map_err(|e| ChainError::Unavailable(format!("unexpected EURC balanceOf: {e}")))?;
+                let eurc_units = i128::try_from(eurc_units)
+                    .map_err(|_| ChainError::Unavailable("EURC balanceOf overflows i128".to_owned()))?;
+                let eurc_ledger = engipay_core::Money::from_network_units(
+                    Asset::Eurc,
+                    Chain::Base,
+                    eurc_units,
+                )
+                .map_err(|e| ChainError::Unavailable(format!("EURC balance scaling failed: {e}")))?;
+                let entry = totals.entry(Asset::Eurc).or_insert(0);
+                *entry = entry
+                    .checked_add(eurc_ledger.minor)
+                    .ok_or_else(|| ChainError::Unavailable("EURC balance sum overflows i128".to_owned()))?;
+            }
         }
 
         Ok(totals.into_iter().collect())
@@ -225,9 +265,15 @@ impl BaseClient {
             .map_err(|e| ChainError::Unavailable(format!("could not decode {method} result: {e}")))
     }
 
-    /// Queries `eth_getLogs` for USDC Transfer events in the given block range.
+    /// Queries `eth_getLogs` for ERC-20 Transfer events in the given block range.
     async fn get_logs(&self, from_block: u64, to_block: u64) -> Result<Vec<Log>, ChainError> {
-        let params = transfer_filter(self.network, from_block, to_block, &self.deposit_addresses);
+        let params = transfer_filter_with_eurc(
+            self.network,
+            from_block,
+            to_block,
+            &self.deposit_addresses,
+            self.eurc_enabled,
+        );
         self.rpc("eth_getLogs", params).await
     }
 
@@ -357,10 +403,15 @@ impl ChainClient for BaseClient {
     async fn deposits_since(&self, height: u64) -> Result<Vec<ObservedDeposit>, ChainError> {
         let current_block = self.latest_height().await?;
 
-        // USDC: one eth_getLogs call covers the whole range.
+        // USDC (and EURC when enabled): one eth_getLogs call covers the whole range.
         let logs = self.get_logs(height, current_block).await?;
-        let mut deposits =
-            deposits_from_logs(&logs, self.network, current_block, &self.deposit_addresses);
+        let mut deposits = deposits_from_logs_with_eurc(
+            &logs,
+            self.network,
+            current_block,
+            &self.deposit_addresses,
+            self.eurc_enabled,
+        );
 
         // Native ETH: no log exists, so each block's transactions are read.
         deposits.extend(self.eth_deposits_between(height, current_block).await?);

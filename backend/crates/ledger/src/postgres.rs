@@ -897,6 +897,7 @@ async fn get_hold(
 
             let asset = match asset_str.as_str() {
                 "USDC" => Asset::Usdc,
+                "EURC" => Asset::Eurc,
                 "ETH" => Asset::Eth,
                 "BTC" => Asset::Btc,
                 "XLM" => Asset::Xlm,

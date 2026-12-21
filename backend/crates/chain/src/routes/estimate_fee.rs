@@ -482,7 +482,7 @@ pub fn quote(
 /// Gas an asset's transfer costs on Base.
 const fn transfer_gas_limit(asset: Asset) -> u64 {
     match asset {
-        Asset::Usdc => ERC20_TRANSFER_GAS_LIMIT,
+        Asset::Usdc | Asset::Eurc => ERC20_TRANSFER_GAS_LIMIT,
         _ => ETH_TRANSFER_GAS_LIMIT,
     }
 }

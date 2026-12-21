@@ -61,8 +61,8 @@ struct EventFilter<'a> {
     /// Only `"contract"` events are relevant (not `"system"` or `"diagnostic"`).
     #[serde(rename = "type")]
     kind: &'static str,
-    /// Restrict to the USDC SAC contract only.
-    contract_ids: [&'a str; 1],
+    /// Restrict to Circle's USDC (and EURC when enabled) SAC contract(s).
+    contract_ids: Vec<&'a str>,
     /// Topic filter: position 0 must be the `Symbol("transfer")` segment.
     topics: [[&'a str; 1]; 1],
 }
@@ -157,13 +157,41 @@ pub async fn soroban_deposits_since(
     from_ledger: u64,
     latest_ledger: u64,
 ) -> Result<Vec<ObservedDeposit>, ChainError> {
+    soroban_deposits_since_with_eurc(
+        http,
+        rpc_url,
+        network,
+        custody,
+        from_ledger,
+        latest_ledger,
+        false,
+    )
+    .await
+}
+
+/// Like [`soroban_deposits_since`], optionally watching Circle's EURC SAC
+/// contract when `eurc_enabled` is true.
+pub async fn soroban_deposits_since_with_eurc(
+    http: &reqwest::Client,
+    rpc_url: &str,
+    network: StellarNetwork,
+    custody: &str,
+    from_ledger: u64,
+    latest_ledger: u64,
+    eurc_enabled: bool,
+) -> Result<Vec<ObservedDeposit>, ChainError> {
     let usdc_contract = network.usdc_contract_id();
+    let eurc_contract = eurc_enabled.then(|| network.eurc_contract_id());
     let mut deposits = Vec::new();
     let mut cursor: Option<String> = None;
 
     // Pages loop. The RPC may cap each page at `MAX_EVENTS`; if a page is
     // full we paginate using the last event's `id` as the cursor.
     loop {
+        let mut contract_ids = vec![usdc_contract.as_str()];
+        if let Some(ref eurc_id) = eurc_contract {
+            contract_ids.push(eurc_id.as_str());
+        }
         let params = GetEventsParams {
             start_ledger: if cursor.is_none() {
                 Some(from_ledger)
@@ -173,7 +201,7 @@ pub async fn soroban_deposits_since(
             end_ledger: None,
             filters: [EventFilter {
                 kind: "contract",
-                contract_ids: [usdc_contract.as_str()],
+                contract_ids,
                 // First topic must be Symbol("transfer"). We use a wildcard here
                 // because the exact XDR encoding of a Symbol depends on the
                 // `xdrFormat` in use; the server-side `is_symbol_transfer` check
@@ -228,7 +256,11 @@ pub async fn soroban_deposits_since(
         for event in result.events {
             // Double-check the contract ID — the RPC filter is a best-effort
             // hint; we must not trust it for security-sensitive decisions.
-            if event.contract_id != usdc_contract {
+            let allowed = event.contract_id == usdc_contract
+                || eurc_contract
+                    .as_deref()
+                    .is_some_and(|eurc_id| event.contract_id == eurc_id);
+            if !allowed {
                 warn!(
                     event_id = %event.id,
                     contract_id = %event.contract_id,
@@ -238,7 +270,13 @@ pub async fn soroban_deposits_since(
                 continue;
             }
 
-            match deposit_from_event(&event, custody, network, latest_ledger) {
+            match deposit_from_event_with_eurc(
+                &event,
+                custody,
+                network,
+                latest_ledger,
+                eurc_enabled,
+            ) {
                 Ok(deposit) => deposits.push(deposit),
                 Err(SorobanSkipped::NotForCustody) => {}
                 Err(reason) => {
@@ -316,9 +354,29 @@ impl SorobanSkipped {
 pub fn deposit_from_event(
     event: &RpcEvent,
     custody: &str,
-    _network: StellarNetwork,
+    network: StellarNetwork,
     latest_ledger: u64,
 ) -> Result<ObservedDeposit, SorobanSkipped> {
+    deposit_from_event_with_eurc(event, custody, network, latest_ledger, false)
+}
+
+/// Like [`deposit_from_event`], optionally accepting Circle's EURC SAC when
+/// `eurc_enabled` is true.
+pub fn deposit_from_event_with_eurc(
+    event: &RpcEvent,
+    custody: &str,
+    network: StellarNetwork,
+    latest_ledger: u64,
+    eurc_enabled: bool,
+) -> Result<ObservedDeposit, SorobanSkipped> {
+    let asset = if event.contract_id == network.usdc_contract_id() {
+        Asset::Usdc
+    } else if eurc_enabled && event.contract_id == network.eurc_contract_id() {
+        Asset::Eurc
+    } else {
+        return Err(SorobanSkipped::WrongContract);
+    };
+
     // ── topic validation ──────────────────────────────────────────────────────
 
     // A transfer event has exactly 3 topics: [symbol, from, to].
@@ -355,7 +413,7 @@ pub fn deposit_from_event(
 
     // ── build deposit ─────────────────────────────────────────────────────────
 
-    let money = Money::from_network_units(Asset::Usdc, Chain::Stellar, amount)
+    let money = Money::from_network_units(asset, Chain::Stellar, amount)
         .map_err(|_| SorobanSkipped::MalformedData("amount out of ledger range"))?;
 
     // The deposit address is the muxed M... address when we have a muxed ID,
@@ -1067,5 +1125,21 @@ pub mod tests {
     #[test]
     fn soroban_cursor_key_is_distinct_from_the_horizon_key() {
         assert_ne!(SOROBAN_CHAIN_KEY, super::super::cursor::STELLAR_CHAIN_KEY);
+    }
+
+    #[test]
+    fn eurc_sac_event_requires_flag_and_preserves_decimals() {
+        let event = transfer_event(serde_json::json!({
+            "contractId": StellarNetwork::Testnet.eurc_contract_id(),
+            "value": { "i128": { "hi": 0, "lo": 123_456_789u64 } }
+        }));
+        assert_eq!(
+            deposit_from_event_with_eurc(&event, &g_account(1), StellarNetwork::Testnet, 100, false),
+            Err(SorobanSkipped::WrongContract)
+        );
+        let deposit =
+            deposit_from_event_with_eurc(&event, &g_account(1), StellarNetwork::Testnet, 100, true)
+                .unwrap();
+        assert_eq!(deposit.money, Money::from_minor(Asset::Eurc, 123_456_789));
     }
 }

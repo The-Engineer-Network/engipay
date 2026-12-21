@@ -23,6 +23,10 @@ describe("sanitizeAmount", () => {
     assert.equal(sanitizeAmount("1.1234567", decimalsForAsset("USDC")), "1.123456")
   })
 
+  it("blocks a seventh decimal for EURC", () => {
+    assert.equal(sanitizeAmount("1.1234567", decimalsForAsset("EURC")), "1.123456")
+  })
+
   it("drops the separator when no decimals are allowed", () => {
     assert.equal(sanitizeAmount("10.5", 0), "10")
   })

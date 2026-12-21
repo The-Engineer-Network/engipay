@@ -279,6 +279,18 @@ pub fn deposit_from_record(
     network: StellarNetwork,
     latest_ledger: u64,
 ) -> Result<ObservedDeposit, Skipped> {
+    deposit_from_record_with_eurc(record, custody, network, latest_ledger, false)
+}
+
+/// Like [`deposit_from_record`], optionally accepting Circle's EURC when
+/// `eurc_enabled` is true.
+pub fn deposit_from_record_with_eurc(
+    record: &PaymentRecord,
+    custody: &str,
+    network: StellarNetwork,
+    latest_ledger: u64,
+    eurc_enabled: bool,
+) -> Result<ObservedDeposit, Skipped> {
     let is_payment = matches!(
         record.kind.as_str(),
         "payment" | "path_payment_strict_receive" | "path_payment_strict_send"
@@ -301,12 +313,17 @@ pub fn deposit_from_record(
             let asset_type = record.asset_type.as_deref().unwrap_or_default();
             let code = record.asset_code.clone().unwrap_or_default();
             let issuer = record.asset_issuer.clone().unwrap_or_default();
-            // Circle issues USDC as alphanum4 only. A 12-character asset named
-            // "USDC" is a different token that borrows the ticker, so it is
-            // counterfeit even when it names Circle's issuer.
-            let usdc_shape_ok = asset_type == "credit_alphanum4";
-            if code == "USDC" && issuer == network.usdc_issuer() && usdc_shape_ok {
+            // Circle issues USDC and EURC as alphanum4 only. A 12-character asset
+            // borrowing the ticker is a different token even with Circle's issuer.
+            let shape_ok = asset_type == "credit_alphanum4";
+            if code == "USDC" && issuer == network.usdc_issuer() && shape_ok {
                 Asset::Usdc
+            } else if eurc_enabled
+                && code == "EURC"
+                && issuer == network.eurc_issuer()
+                && shape_ok
+            {
+                Asset::Eurc
             } else {
                 // Flag tokens named "USDC" from the wrong issuer separately so
                 // operators can distinguish counterfeit USDC from unknown assets.
@@ -541,6 +558,52 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(found.money, Money::from_minor(Asset::Usdc, 100_000_001));
+    }
+
+    #[test]
+    fn eurc_from_circle_requires_flag_and_preserves_seven_decimals() {
+        let eurc_record = record(serde_json::json!({
+            "asset_type": "credit_alphanum4",
+            "asset_code": "EURC",
+            "asset_issuer": StellarNetwork::Testnet.eurc_issuer(),
+            "amount": "10.0000001",
+        }));
+        assert!(matches!(
+            deposit_from_record_with_eurc(&eurc_record, &custody(), StellarNetwork::Testnet, 104, false),
+            Err(Skipped::UnsupportedAsset { .. })
+        ));
+        let found = deposit_from_record_with_eurc(
+            &eurc_record,
+            &custody(),
+            StellarNetwork::Testnet,
+            104,
+            true,
+        )
+        .unwrap();
+        assert_eq!(found.money, Money::from_minor(Asset::Eurc, 100_000_001));
+    }
+
+    #[test]
+    fn counterfeit_or_wrong_shape_eurc_is_refused() {
+        let wrong_issuer = record(serde_json::json!({
+            "asset_type": "credit_alphanum4",
+            "asset_code": "EURC",
+            "asset_issuer": sender(),
+        }));
+        assert!(matches!(
+            deposit_from_record_with_eurc(&wrong_issuer, &custody(), StellarNetwork::Testnet, 104, true),
+            Err(Skipped::UnsupportedAsset { .. })
+        ));
+
+        let alphanum12 = record(serde_json::json!({
+            "asset_type": "credit_alphanum12",
+            "asset_code": "EURC",
+            "asset_issuer": StellarNetwork::Testnet.eurc_issuer(),
+        }));
+        assert!(matches!(
+            deposit_from_record_with_eurc(&alphanum12, &custody(), StellarNetwork::Testnet, 104, true),
+            Err(Skipped::UnsupportedAsset { .. })
+        ));
     }
 
     #[test]

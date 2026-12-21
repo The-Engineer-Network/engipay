@@ -14,8 +14,12 @@ export interface StellarNetworkConfig {
   horizonUrl: string
   /** Circle's USDC issuer. A token called USDC from any other account is not USDC. */
   usdcIssuer: string
+  /** Circle's EURC issuer. A token called EURC from any other account is not EURC. */
+  eurcIssuer: string
   explorerUrl: string
 }
+
+export const EURC_ENABLED = process.env.NEXT_PUBLIC_EURC_ENABLED === "true"
 
 const NETWORKS: Record<StellarNetworkName, StellarNetworkConfig> = {
   testnet: {
@@ -24,6 +28,7 @@ const NETWORKS: Record<StellarNetworkName, StellarNetworkConfig> = {
     passphrase: "Test SDF Network ; September 2015",
     horizonUrl: "https://horizon-testnet.stellar.org",
     usdcIssuer: "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
+    eurcIssuer: "GB3Q6QDZYTHWT7E5PVS3W7FUT5GVAFC5KSZFFLPU25GO7VTC3NM2ZTVO",
     explorerUrl: "https://stellar.expert/explorer/testnet",
   },
   mainnet: {
@@ -32,6 +37,7 @@ const NETWORKS: Record<StellarNetworkName, StellarNetworkConfig> = {
     passphrase: "Public Global Stellar Network ; September 2015",
     horizonUrl: "https://horizon.stellar.org",
     usdcIssuer: "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
+    eurcIssuer: "GDHU6WRG4IEQXM5NZ4BMPKOXHW76MZM4Y2IEMFDVXBSDP6SJY4ITNPP2",
     explorerUrl: "https://stellar.expert/explorer/public",
   },
 }
@@ -44,7 +50,7 @@ export const stellarNetwork: StellarNetworkConfig = {
   horizonUrl: (process.env.NEXT_PUBLIC_STELLAR_HORIZON_URL || selected.horizonUrl).replace(/\/$/, ""),
 }
 
-export type StellarAssetCode = "XLM" | "USDC"
+export type StellarAssetCode = "XLM" | "USDC" | "EURC"
 
 export interface StellarBalances {
   /** False until the account has received its first 1 XLM. */
@@ -57,6 +63,8 @@ export interface StellarBalances {
   xlmSpendable: string
   /** Null when the account has no USDC trustline, so it cannot hold USDC yet. */
   usdc: string | null
+  /** Null when the account has no EURC trustline, so it cannot hold EURC yet. */
+  eurc: string | null
 }
 
 const STROOPS_PER_UNIT = 10_000_000n
@@ -98,7 +106,8 @@ interface HorizonAccount {
 /** Works out balances from a Horizon account record. Exported for tests. */
 export function balancesFromAccount(
   account: HorizonAccount,
-  usdcIssuer: string = stellarNetwork.usdcIssuer
+  usdcIssuer: string = stellarNetwork.usdcIssuer,
+  eurcIssuer: string = stellarNetwork.eurcIssuer
 ): StellarBalances {
   const native = account.balances.find((balance) => balance.asset_type === "native")
   const usdc = account.balances.find(
@@ -106,6 +115,12 @@ export function balancesFromAccount(
       balance.asset_type === "credit_alphanum4" &&
       balance.asset_code === "USDC" &&
       balance.asset_issuer === usdcIssuer
+  )
+  const eurc = account.balances.find(
+    (balance) =>
+      balance.asset_type === "credit_alphanum4" &&
+      balance.asset_code === "EURC" &&
+      balance.asset_issuer === eurcIssuer
   )
 
   const xlm = native ? toStroops(native.balance) : 0n
@@ -123,6 +138,7 @@ export function balancesFromAccount(
     xlm: fromStroops(xlm),
     xlmSpendable: fromStroops(spendable),
     usdc: usdc ? fromStroops(toStroops(usdc.balance)) : null,
+    eurc: eurc ? fromStroops(toStroops(eurc.balance)) : null,
   }
 }
 
@@ -138,7 +154,7 @@ async function horizon<T>(path: string): Promise<T | null> {
 /** Balances for an account, or an unfunded result if it does not exist yet. */
 export async function fetchStellarBalances(account: string): Promise<StellarBalances> {
   const record = await horizon<HorizonAccount>(`/accounts/${encodeURIComponent(account)}`)
-  if (!record) return { funded: false, xlm: "0", xlmSpendable: "0", usdc: null }
+  if (!record) return { funded: false, xlm: "0", xlmSpendable: "0", usdc: null, eurc: null }
   return balancesFromAccount(record)
 }
 

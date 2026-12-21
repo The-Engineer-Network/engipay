@@ -26,6 +26,7 @@ import { cn } from "@/lib/utils"
 
 const ASSET_METADATA: Record<string, { name: string; icon: string }> = {
   USDC: { name: "USD Coin", icon: "💵" },
+  EURC: { name: "Euro Coin", icon: "💶" },
   ETH: { name: "Ether", icon: "🔷" },
   XLM: { name: "Stellar Lumens", icon: "✨" },
   BTC: { name: "Bitcoin", icon: "₿" },

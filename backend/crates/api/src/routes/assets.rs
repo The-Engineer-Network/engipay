@@ -1,3 +1,4 @@
+use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
 use engipay_core::{Asset, Chain};
@@ -28,10 +29,11 @@ pub struct NetworkInfo {
 
 /// The assets EngiPay supports, from the single definition in `engipay-core`,
 /// so the app never shows an asset or network the backend cannot move.
-async fn list_assets() -> Json<Vec<AssetInfo>> {
+async fn list_assets(State(state): State<AppState>) -> Json<Vec<AssetInfo>> {
     Json(
         Asset::ALL
             .into_iter()
+            .filter(|&asset| asset != Asset::Eurc || state.config.eurc_enabled)
             .map(|asset| AssetInfo {
                 symbol: asset.symbol(),
                 name: asset.name(),
@@ -70,7 +72,8 @@ mod tests {
 
     #[tokio::test]
     async fn list_assets_returns_usdc_xlm_eth_and_btc_with_decimals() {
-        let Json(assets) = list_assets().await;
+        let state = AppState::with_fakes(None, Config::for_tests(), RateLimiter::new());
+        let Json(assets) = list_assets(State(state)).await;
 
         let usdc = assets
             .iter()
@@ -99,6 +102,35 @@ mod tests {
             .expect("BTC must be present");
         assert_eq!(btc.name, "Bitcoin");
         assert_eq!(btc.decimals, 8);
+
+        assert!(
+            assets.iter().all(|a| a.symbol != "EURC"),
+            "EURC must stay hidden when eurc_enabled is false"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_assets_includes_eurc_when_enabled() {
+        let mut config = Config::for_tests();
+        config.eurc_enabled = true;
+        let state = AppState::with_fakes(None, config, RateLimiter::new());
+        let Json(assets) = list_assets(State(state)).await;
+
+        let eurc = assets
+            .iter()
+            .find(|a| a.symbol == "EURC")
+            .expect("EURC must be present when enabled");
+        assert_eq!(eurc.decimals, 7);
+        assert!(
+            eurc.networks
+                .iter()
+                .any(|n| n.chain == Chain::Base && n.decimals == 6)
+        );
+        assert!(
+            eurc.networks
+                .iter()
+                .any(|n| n.chain == Chain::Stellar && n.decimals == 7)
+        );
     }
 
     #[tokio::test]

@@ -9,6 +9,7 @@ import assert from "node:assert/strict"
 import { balancesFromAccount, describeResultCodes, fromStroops, toStroops } from "./stellar.ts"
 
 const ISSUER = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5"
+const EURC_ISSUER = "GB3Q6QDZYTHWT7E5PVS3W7FUT5GVAFC5KSZFFLPU25GO7VTC3NM2ZTVO"
 const OTHER_ISSUER = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN"
 
 describe("toStroops and fromStroops", () => {
@@ -91,6 +92,23 @@ describe("balancesFromAccount", () => {
     })
     assert.equal(balancesFromAccount(account(ISSUER), ISSUER).usdc, "25.5")
     assert.equal(balancesFromAccount(account(OTHER_ISSUER), ISSUER).usdc, null)
+  })
+
+  it("only counts EURC from the configured Circle issuer with seven decimals", () => {
+    const account = (issuer: string) => ({
+      subentry_count: 1,
+      balances: [
+        { asset_type: "native", balance: "5.0000000" },
+        {
+          asset_type: "credit_alphanum4",
+          asset_code: "EURC",
+          asset_issuer: issuer,
+          balance: "12.3456789",
+        },
+      ],
+    })
+    assert.equal(balancesFromAccount(account(EURC_ISSUER), ISSUER, EURC_ISSUER).eurc, "12.3456789")
+    assert.equal(balancesFromAccount(account(OTHER_ISSUER), ISSUER, EURC_ISSUER).eurc, null)
   })
 })
 

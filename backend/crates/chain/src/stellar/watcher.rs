@@ -405,4 +405,67 @@ mod tests {
             .expect("watcher did not stop within 2 s after cancellation")
             .expect("watcher task panicked");
     }
+
+    #[tokio::test]
+    async fn watcher_reports_eurc_deposit_when_enabled() {
+        let server = MockServer::start().await;
+        let custody = g_account(1);
+        let muxed = muxed_deposit_address(&custody, 11).unwrap();
+
+        mount_root(&server, 100).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/accounts/{custody}/payments")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "_embedded": { "records": [
+                    {
+                        "paging_token": "206158434309",
+                        "type": "payment",
+                        "transaction_hash": "eeff00",
+                        "transaction_successful": true,
+                        "to": custody,
+                        "to_muxed": muxed,
+                        "asset_type": "credit_alphanum4",
+                        "asset_code": "EURC",
+                        "asset_issuer": StellarNetwork::Testnet.eurc_issuer(),
+                        "amount": "12.3456789",
+                        "transaction": { "ledger": 99, "successful": true }
+                    }
+                ]}
+            })))
+            .mount(&server)
+            .await;
+
+        let config = StellarConfig::new(StellarNetwork::Testnet, Some(server.uri()), &custody)
+            .unwrap()
+            .with_eurc_enabled(true);
+        let client = StellarClient::new(config).unwrap();
+        let w = StellarWatcher::new(client, Duration::from_millis(50));
+
+        let cancel = CancellationToken::new();
+        let collected: Arc<Mutex<Vec<ObservedDeposit>>> = Arc::new(Mutex::new(Vec::new()));
+        let collected_clone = collected.clone();
+        let cancel_clone = cancel.clone();
+
+        let handle = tokio::spawn(async move {
+            w.run(99, cancel_clone, |deposit| {
+                let collected = collected.clone();
+                async move {
+                    collected.lock().unwrap().push(deposit);
+                }
+            })
+            .await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        cancel.cancel();
+        handle.await.unwrap();
+
+        let deposits = collected_clone.lock().unwrap();
+        assert_eq!(deposits.len(), 1);
+        assert_eq!(
+            deposits[0].money,
+            engipay_core::Money::from_minor(engipay_core::Asset::Eurc, 123_456_789)
+        );
+        assert_eq!(deposits[0].address, muxed);
+    }
 }

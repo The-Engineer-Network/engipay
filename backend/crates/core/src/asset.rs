@@ -29,10 +29,11 @@ pub enum Asset {
     Usdc,
     Btc,
     Xlm,
+    Eurc,
 }
 
 impl Asset {
-    pub const ALL: [Asset; 4] = [Asset::Eth, Asset::Usdc, Asset::Btc, Asset::Xlm];
+    pub const ALL: [Asset; 5] = [Asset::Eth, Asset::Usdc, Asset::Btc, Asset::Xlm, Asset::Eurc];
 
     pub const fn symbol(self) -> &'static str {
         match self {
@@ -40,6 +41,7 @@ impl Asset {
             Asset::Usdc => "USDC",
             Asset::Btc => "BTC",
             Asset::Xlm => "XLM",
+            Asset::Eurc => "EURC",
         }
     }
 
@@ -49,6 +51,7 @@ impl Asset {
             Asset::Usdc => "USD Coin",
             Asset::Btc => "Bitcoin",
             Asset::Xlm => "Stellar Lumens",
+            Asset::Eurc => "Euro Coin",
         }
     }
 
@@ -59,6 +62,7 @@ impl Asset {
             Asset::Usdc => &[Chain::Base, Chain::Stellar],
             Asset::Btc => &[Chain::Bitcoin],
             Asset::Xlm => &[Chain::Stellar],
+            Asset::Eurc => &[Chain::Base, Chain::Stellar],
         }
     }
 
@@ -68,13 +72,14 @@ impl Asset {
 
     /// Precision the *ledger* stores this asset at: the finest precision of any
     /// network it lives on, so a deposit from any network is recorded exactly.
-    /// USDC is 6 decimals on Base but 7 on Stellar, so the ledger uses 7.
+    /// USDC and EURC are 6 decimals on Base but 7 on Stellar, so the ledger uses 7.
     pub const fn decimals(self) -> u32 {
         match self {
             Asset::Eth => 18,
             Asset::Usdc => 7,
             Asset::Btc => 8,
             Asset::Xlm => 7,
+            Asset::Eurc => 7,
         }
     }
 
@@ -86,6 +91,8 @@ impl Asset {
             (Asset::Usdc, Chain::Stellar) => Some(7),
             (Asset::Btc, Chain::Bitcoin) => Some(8),
             (Asset::Xlm, Chain::Stellar) => Some(7),
+            (Asset::Eurc, Chain::Base) => Some(6),
+            (Asset::Eurc, Chain::Stellar) => Some(7),
             _ => None,
         }
     }
@@ -136,6 +143,7 @@ mod tests {
         assert_eq!("usdc".parse::<Asset>(), Ok(Asset::Usdc));
         assert_eq!(" BTC ".parse::<Asset>(), Ok(Asset::Btc));
         assert_eq!("xlm".parse::<Asset>(), Ok(Asset::Xlm));
+        assert_eq!("eurc".parse::<Asset>(), Ok(Asset::Eurc));
     }
 
     #[test]
@@ -185,6 +193,18 @@ mod tests {
     fn network_precision_is_none_off_network() {
         assert_eq!(Asset::Usdc.network_decimals(Chain::Base), Some(6));
         assert_eq!(Asset::Usdc.network_decimals(Chain::Stellar), Some(7));
+        assert_eq!(Asset::Eurc.network_decimals(Chain::Base), Some(6));
+        assert_eq!(Asset::Eurc.network_decimals(Chain::Stellar), Some(7));
+        assert_eq!(Asset::Eurc.network_decimals(Chain::Bitcoin), None);
         assert_eq!(Asset::Eth.network_decimals(Chain::Stellar), None);
+    }
+
+    #[test]
+    fn eurc_lives_on_base_and_stellar() {
+        assert_eq!(Asset::Eurc.networks(), &[Chain::Base, Chain::Stellar]);
+        assert!(Asset::Eurc.is_on(Chain::Base));
+        assert!(Asset::Eurc.is_on(Chain::Stellar));
+        assert!(!Asset::Eurc.is_on(Chain::Bitcoin));
+        assert_eq!(Asset::Eurc.decimals(), 7);
     }
 }

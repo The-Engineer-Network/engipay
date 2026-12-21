@@ -175,14 +175,17 @@ async fn get_balances(
     let user_id = auth.user_id(state.config.jwt_secret.as_bytes())?;
     let db_router = DatabaseRouter::new(state.database.clone(), state.replica_database.clone());
 
-    let balances = db_router
+    let balances: Vec<Balance> = db_router
         .read_with_fallback(|pool| async move {
             let store = PostgresLedgerStore::new(pool.clone());
             store.get_user_balances(user_id).await
         },
         true)
         .await
-        .map_err(|err| ApiError::Internal(anyhow::anyhow!(err.to_string())))?;
+        .map_err(|err| ApiError::Internal(anyhow::anyhow!(err.to_string())))?
+        .into_iter()
+        .filter(|b| b.asset != Asset::Eurc || state.config.eurc_enabled)
+        .collect();
 
     if !params.include_holds {
         let response: Vec<BalanceResponse> = balances
@@ -194,7 +197,7 @@ async fn get_balances(
         })?));
     }
 
-    let active_holds = db_router
+    let active_holds: Vec<HoldItem> = db_router
         .read_with_fallback(|pool| async move {
             let store = PostgresLedgerStore::new(pool.clone());
             store.get_active_holds(user_id).await
@@ -203,6 +206,7 @@ async fn get_balances(
         .await
         .map_err(|err| ApiError::Internal(anyhow::anyhow!(err.to_string())))?
         .into_iter()
+        .filter(|h| h.asset != Asset::Eurc || state.config.eurc_enabled)
         .map(HoldItem::from_active_hold)
         .collect();
 
@@ -249,6 +253,14 @@ mod tests {
         assert_eq!(format_minor(Asset::Usdc, 0), "0.0000000");
         assert_eq!(format_minor(Asset::Usdc, 1), "0.0000001");
         assert_eq!(format_minor(Asset::Usdc, 250_000_000), "25.0000000");
+    }
+
+    #[test]
+    fn formats_eurc_with_seven_decimals() {
+        assert_eq!(format_minor(Asset::Eurc, 15_000_000), "1.5000000");
+        assert_eq!(format_minor(Asset::Eurc, 0), "0.0000000");
+        assert_eq!(format_minor(Asset::Eurc, 1), "0.0000001");
+        assert_eq!(format_minor(Asset::Eurc, 250_000_000), "25.0000000");
     }
 
     #[test]

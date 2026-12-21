@@ -7,6 +7,7 @@
 export const ASSET_DECIMALS: Record<string, number> = {
   ETH: 18,
   USDC: 6,
+  EURC: 6,
   XLM: 7,
   BTC: 8,
 }

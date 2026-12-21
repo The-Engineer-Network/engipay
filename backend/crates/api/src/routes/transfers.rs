@@ -233,6 +233,9 @@ async fn create_transfer(
     auth: AuthUser,
     Json(request): Json<TransferRequest>,
 ) -> Result<impl IntoResponse, TransferError> {
+    if request.asset == Asset::Eurc && !state.config.eurc_enabled {
+        return Err(ApiError::BadRequest("EURC is not enabled".to_string()).into());
+    }
     request
         .validate()
         .map_err(|_| ApiError::BadRequest("invalid transfer request".to_string()))?;

@@ -10,19 +10,29 @@ import assert from "node:assert/strict"
 
 const USDC_BASE = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
 const USDC_BASE_SEPOLIA = "0x036CbD53842c5426634e7929541eC2318f3dCF7e"
+const EURC_BASE = "0x60a3E35Cc302bFA44Cb288Bc5a4F316Fdb1adb42"
+const EURC_BASE_SEPOLIA = "0x808456652fdb597867f38412077A9182bf77359F"
 
 type TokensModule = typeof import("./tokens.ts")
 
 const originalChainEnv = process.env.NEXT_PUBLIC_CHAIN_ENV
+const originalEurcEnv = process.env.NEXT_PUBLIC_EURC_ENABLED
 
 /**
- * CHAIN_ID is read once when the module loads, so each network gets its own
- * fresh copy of the module rather than sharing a cached one.
+ * CHAIN_ID and EURC_ENABLED are read once when the module loads, so each
+ * combination gets its own fresh copy of the module rather than sharing cache.
  */
-async function tokensFor(chainEnv: string | undefined): Promise<TokensModule> {
+async function tokensFor(
+  chainEnv: string | undefined,
+  eurcEnabled?: string | undefined
+): Promise<TokensModule> {
   if (chainEnv === undefined) delete process.env.NEXT_PUBLIC_CHAIN_ENV
   else process.env.NEXT_PUBLIC_CHAIN_ENV = chainEnv
-  return (await import(`./tokens.ts?chainEnv=${chainEnv ?? "unset"}`)) as TokensModule
+  if (eurcEnabled === undefined) delete process.env.NEXT_PUBLIC_EURC_ENABLED
+  else process.env.NEXT_PUBLIC_EURC_ENABLED = eurcEnabled
+  return (await import(
+    `./tokens.ts?chainEnv=${chainEnv ?? "unset"}&eurc=${eurcEnabled ?? "unset"}`
+  )) as TokensModule
 }
 
 /** The list should hold exactly one USDC entry, and return it. */
@@ -36,6 +46,8 @@ function usdcOf(module: TokensModule) {
 after(() => {
   if (originalChainEnv === undefined) delete process.env.NEXT_PUBLIC_CHAIN_ENV
   else process.env.NEXT_PUBLIC_CHAIN_ENV = originalChainEnv
+  if (originalEurcEnv === undefined) delete process.env.NEXT_PUBLIC_EURC_ENABLED
+  else process.env.NEXT_PUBLIC_EURC_ENABLED = originalEurcEnv
 })
 
 describe("TRACKED_TOKENS per network", () => {
@@ -82,5 +94,25 @@ describe("TRACKED_TOKENS per network", () => {
       assert.notEqual(token.address, token.address.toLowerCase())
       assert.notEqual(token.address, token.address.toUpperCase())
     }
+  })
+
+  it("includes EURC with six decimals only when NEXT_PUBLIC_EURC_ENABLED is true", async () => {
+    const disabled = await tokensFor("mainnet", "false")
+    assert.equal(disabled.TRACKED_TOKENS.some((t) => t.symbol === "EURC"), false)
+
+    const mainnet = (await tokensFor("mainnet", "true")).TRACKED_TOKENS.find(
+      (t) => t.symbol === "EURC"
+    )
+    assert.ok(mainnet, "EURC must be present on Base mainnet when enabled")
+    assert.equal(mainnet.address, EURC_BASE)
+    assert.equal(mainnet.decimals, 6)
+
+    const testnet = (await tokensFor("testnet", "true")).TRACKED_TOKENS.find(
+      (t) => t.symbol === "EURC"
+    )
+    assert.ok(testnet, "EURC must be present on Base Sepolia when enabled")
+    assert.equal(testnet.address, EURC_BASE_SEPOLIA)
+    assert.equal(testnet.decimals, 6)
+    assert.notEqual(mainnet.address.toLowerCase(), testnet.address.toLowerCase())
   })
 })
