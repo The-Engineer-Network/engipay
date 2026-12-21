@@ -1,9 +1,14 @@
 //! Scheduled hot-wallet balance monitoring.
-use std::{collections::{HashMap, HashSet}, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
-use crate::{bitcoin::BitcoinEsploraClient, evm::BaseClient, metrics, stellar::StellarClient};
+use crate::{
+    bitcoin::BitcoinEsploraClient, evm::BaseClient, metrics, stellar::StellarClient,
+};
 
 pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -19,7 +24,12 @@ pub struct BalanceMonitorWorker {
 }
 
 impl BalanceMonitorWorker {
-    pub fn new(pool: PgPool, stellar: StellarClient, base: Option<BaseClient>, bitcoin: Option<BitcoinEsploraClient>) -> Self {
+    pub fn new(
+        pool: PgPool,
+        stellar: StellarClient,
+        base: Option<BaseClient>,
+        bitcoin: Option<BitcoinEsploraClient>,
+    ) -> Self {
         let mut floors = HashMap::new();
         for (chain, asset, variable) in [
             ("stellar", "XLM", "HOT_WALLET_MIN_STELLAR_XLM"),
@@ -35,9 +45,15 @@ impl BalanceMonitorWorker {
             }
         }
         Self {
-            pool, stellar, base, bitcoin, floors,
+            pool,
+            stellar,
+            base,
+            bitcoin,
+            floors,
             alerted: tokio::sync::Mutex::new(HashSet::new()),
-            webhook_url: std::env::var("RECONCILIATION_WEBHOOK_URL").ok().filter(|v| !v.trim().is_empty()),
+            webhook_url: std::env::var("RECONCILIATION_WEBHOOK_URL")
+                .ok()
+                .filter(|value| !value.trim().is_empty()),
             http: reqwest::Client::new(),
         }
     }
@@ -67,12 +83,20 @@ impl BalanceMonitorWorker {
             }
         }
         if let Some(bitcoin) = &self.bitcoin {
-            balances.insert(("bitcoin".into(), "BTC".into()), i128::from(bitcoin.custody_balance_sats().await?));
+            balances.insert(
+                ("bitcoin".into(), "BTC".into()),
+                i128::from(bitcoin.custody_balance_sats().await?),
+            );
         }
 
         let rows: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT chain, asset, COALESCE(SUM(amount + estimated_network_fee), 0)::text FROM withdrawals WHERE status IN ('pending_broadcast', 'cooling_off', 'broadcasting') GROUP BY chain, asset"
-        ).fetch_all(&self.pool).await?;
+            "SELECT chain, asset, COALESCE(SUM(amount + estimated_network_fee), 0)::text \
+             FROM withdrawals \
+             WHERE status IN ('pending_broadcast', 'cooling_off', 'broadcasting') \
+             GROUP BY chain, asset",
+        )
+        .fetch_all(&self.pool)
+        .await?;
         let mut queued = HashMap::new();
         for (chain, asset, amount) in rows {
             queued.insert((chain, asset), amount.parse::<i128>()?);
@@ -82,7 +106,9 @@ impl BalanceMonitorWorker {
         keys.extend(self.floors.keys().cloned());
         keys.extend(queued.keys().cloned());
         for (chain, asset) in keys {
-            if !balances.contains_key(&(chain.clone(), asset.clone())) { continue; }
+            if !balances.contains_key(&(chain.clone(), asset.clone())) {
+                continue;
+            }
             let balance = *balances.get(&(chain.clone(), asset.clone())).unwrap_or(&0);
             let floor = *self.floors.get(&(chain.clone(), asset.clone())).unwrap_or(&0);
             let exposure = *queued.get(&(chain.clone(), asset.clone())).unwrap_or(&0);
@@ -91,7 +117,15 @@ impl BalanceMonitorWorker {
             let key = (chain.clone(), asset.clone());
             let mut alerted = self.alerted.lock().await;
             if low && alerted.insert(key.clone()) {
-                error!(chain, asset, balance, floor, queued_withdrawal_exposure = exposure, alert = "hot_wallet_low_balance", "hot-wallet balance is below its configured floor or queued withdrawal exposure");
+                error!(
+                    chain,
+                    asset,
+                    balance,
+                    floor,
+                    queued_withdrawal_exposure = exposure,
+                    alert = "hot_wallet_low_balance",
+                    "hot-wallet balance is below its configured floor or queued withdrawal exposure"
+                );
                 drop(alerted);
                 if let Some(url) = &self.webhook_url {
                     let payload = serde_json::json!({
@@ -102,7 +136,14 @@ impl BalanceMonitorWorker {
                         "configured_floor_minor": floor.to_string(),
                         "queued_withdrawal_exposure_minor": exposure.to_string()
                     });
-                    if let Err(e) = self.http.post(url).json(&payload).send().await.and_then(|r| r.error_for_status()) {
+                    if let Err(e) = self
+                        .http
+                        .post(url)
+                        .json(&payload)
+                        .send()
+                        .await
+                        .and_then(|response| response.error_for_status())
+                    {
                         warn!(error = %e, "could not deliver hot-wallet alert webhook");
                     }
                 } else {
@@ -140,7 +181,9 @@ mod tests {
         assert!(is_low_balance(99, 100, 50) && state.insert(key.clone()));
         assert!(!(is_low_balance(99, 100, 50) && state.insert(key.clone())));
         // A healthy balance clears the latch so a later breach alerts again.
-        if !is_low_balance(100, 100, 50) { state.remove(&key); }
+        if !is_low_balance(100, 100, 50) {
+            state.remove(&key);
+        }
         assert!(is_low_balance(99, 100, 50) && state.insert(key));
     }
 }
