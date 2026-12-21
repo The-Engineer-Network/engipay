@@ -27,8 +27,12 @@ pub struct Config {
     /// Kobo that buy one whole USDC, for Naira buy quotes (`BUY_KOBO_PER_USDC`).
     /// Unset means no quote can be made: the rate is never invented.
     pub buy_kobo_per_usdc: Option<i128>,
-    /// Fee on Naira buys in basis points (`BUY_FEE_BPS`). Unset means no quote.
+    /// Fee on fiat buy quotes in basis points (`BUY_FEE_BPS`). Unset means no quote.
     pub buy_fee_bps: Option<u32>,
+    /// Maximum age accepted for fiat provider data (`FIAT_RATE_MAX_AGE_SECONDS`).
+    pub fiat_rate_max_age_seconds: u64,
+    /// Maximum deviation from the provider median (`FIAT_RATE_MAX_DEVIATION_BPS`).
+    pub fiat_rate_max_deviation_bps: u32,
     /// Identifier of the current Ed25519 key used to sign transaction receipts
     /// (`RECEIPT_SIGNING_KEY_ID`). Embedded in every receipt so verifiers can
     /// pick the matching public key.
@@ -98,12 +102,53 @@ impl Config {
 
         let buy_fee_bps = match env::var("BUY_FEE_BPS") {
             Ok(value) if !value.trim().is_empty() => {
-                Some(value.trim().parse().map_err(|_| ConfigError {
+                let parsed: u32 = value.trim().parse().map_err(|_| ConfigError {
                     name: "BUY_FEE_BPS",
                     reason: format!("expected basis points (0-9999), got {value:?}"),
-                })?)
+                })?;
+                if parsed >= 10_000 {
+                    return Err(ConfigError {
+                        name: "BUY_FEE_BPS",
+                        reason: "must be less than 10000".to_owned(),
+                    });
+                }
+                Some(parsed)
             }
             _ => None,
+        };
+
+        let fiat_rate_max_age_seconds = match env::var("FIAT_RATE_MAX_AGE_SECONDS") {
+            Ok(value) if !value.trim().is_empty() => {
+                let parsed: u64 = value.trim().parse().map_err(|_| ConfigError {
+                    name: "FIAT_RATE_MAX_AGE_SECONDS",
+                    reason: format!("expected a positive number of seconds, got {value:?}"),
+                })?;
+                if parsed == 0 {
+                    return Err(ConfigError {
+                        name: "FIAT_RATE_MAX_AGE_SECONDS",
+                        reason: "must be greater than zero".to_owned(),
+                    });
+                }
+                parsed
+            }
+            _ => 86_400,
+        };
+
+        let fiat_rate_max_deviation_bps = match env::var("FIAT_RATE_MAX_DEVIATION_BPS") {
+            Ok(value) if !value.trim().is_empty() => {
+                let parsed: u32 = value.trim().parse().map_err(|_| ConfigError {
+                    name: "FIAT_RATE_MAX_DEVIATION_BPS",
+                    reason: format!("expected basis points from 0 to 10000, got {value:?}"),
+                })?;
+                if parsed > 10_000 {
+                    return Err(ConfigError {
+                        name: "FIAT_RATE_MAX_DEVIATION_BPS",
+                        reason: "must not exceed 10000".to_owned(),
+                    });
+                }
+                parsed
+            }
+            _ => 500,
         };
 
         let withdrawal_review_threshold_minor = match env::var("WITHDRAWAL_REVIEW_THRESHOLD_USDC") {
@@ -197,6 +242,8 @@ impl Config {
             tier_0_daily_limit_minor,
             buy_kobo_per_usdc,
             buy_fee_bps,
+            fiat_rate_max_age_seconds,
+            fiat_rate_max_deviation_bps,
             receipt_signing_key_id,
             receipt_signing_key,
             receipt_historical_public_keys,
@@ -231,6 +278,8 @@ impl Config {
             tier_0_daily_limit_minor: 500 * 10_000_000,
             buy_kobo_per_usdc: None,
             buy_fee_bps: None,
+            fiat_rate_max_age_seconds: 86_400,
+            fiat_rate_max_deviation_bps: 500,
             receipt_signing_key_id: "test-receipt-key".to_owned(),
             // Deterministic Ed25519 test keypair (seed of 32 zero bytes) so
             // tests can both sign and verify receipts. Never use in production.
