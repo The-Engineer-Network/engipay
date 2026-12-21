@@ -128,10 +128,10 @@ pub fn render() -> String {
     );
 
     if let Ok(balances) = HOT_WALLET_BALANCES.lock() {
-        out.push_str("# HELP chain_hot_wallet_balance_minor Current hot-wallet balance in the asset's smallest unit.\\n");
-        out.push_str("# TYPE chain_hot_wallet_balance_minor gauge\\n");
+        out.push_str("# HELP chain_hot_wallet_balance_minor Current hot-wallet balance in the asset's smallest unit.\n");
+        out.push_str("# TYPE chain_hot_wallet_balance_minor gauge\n");
         for ((chain, asset), value) in balances.iter() {
-            out.push_str(&format!("chain_hot_wallet_balance_minor{{chain=\\"{chain}\\",asset=\\"{asset}\\"}} {value}\\n"));
+            out.push_str(&format!("chain_hot_wallet_balance_minor{{chain=\\"{chain}\\",asset=\\"{asset}\\"}} {value}\n"));
         }
     }
 
