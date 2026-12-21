@@ -1,4 +1,4 @@
-# Security policy
+﻿# Security policy
 
 EngiPay handles money. We take every report seriously and are grateful to people who report problems responsibly.
 
@@ -46,3 +46,8 @@ If you follow these rules, we will not pursue legal action against you for your 
 ## If you find a secret
 
 If you find a key, token or password in this repository or its history, report it privately as above, even if you think it is old. Do not use it.
+
+## Threat model
+
+- A STRIDE-style threat model for the custody, deposit, and withdrawal paths now lives in [docs/security/threat-model.md](docs/security/threat-model.md). It maps money-moving entry points to code, records the controls present today, and calls out gaps with follow-up work to track.
+
