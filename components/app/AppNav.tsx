@@ -2,7 +2,7 @@
 
 import Link from "next/link"
 import { usePathname } from "next/navigation"
-import { Home, Receipt, Settings, Store } from "lucide-react"
+import { Banknote, Home, Receipt, Settings, Store } from "lucide-react"
 import { cn } from "@/lib/utils"
 
 /**
@@ -11,6 +11,7 @@ import { cn } from "@/lib/utils"
 const LINKS = [
   { href: "/dashboard", label: "Home", icon: Home },
   { href: "/pos", label: "POS Counter", icon: Store },
+  { href: "/withdrawals", label: "Withdraw", icon: Banknote },
   { href: "/activity", label: "Activity", icon: Receipt },
   { href: "/settings", label: "Settings", icon: Settings },
 ] as const
@@ -26,7 +27,9 @@ export function AppNav() {
       <div className="container">
         <ul className="-mb-px flex gap-1">
           {LINKS.map(({ href, label, icon: Icon }) => {
-            const isActive = pathname === href
+            const isActive = href === "/withdrawals"
+              ? pathname.startsWith("/withdrawals")
+              : pathname === href
             return (
               <li key={href}>
                 <Link

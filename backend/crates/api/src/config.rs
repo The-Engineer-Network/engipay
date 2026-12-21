@@ -47,6 +47,8 @@ pub struct Config {
     /// Withdrawal amount (in USDC minor units, 7 decimals) at or above which a
     /// withdrawal is flagged for manual review (`WITHDRAWAL_REVIEW_THRESHOLD_USDC`).
     pub withdrawal_review_threshold_minor: i128,
+    /// Threshold in whole asset units above which a wallet signature is required.
+    pub withdrawal_signature_threshold: i128,
     /// Set `ENGIPAY_ENV=production` to enable production mode. In production
     /// the API refuses to start when any provider is still a fake.
     pub production_mode: bool,
@@ -58,6 +60,7 @@ pub struct Config {
 
 /// Default withdrawal review threshold: 100 USDC, in minor units.
 pub const DEFAULT_REVIEW_THRESHOLD_MINOR: i128 = 100 * 10_000_000;
+pub const DEFAULT_WITHDRAWAL_SIGNATURE_THRESHOLD: i128 = 100;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{name} is invalid: {reason}")]
@@ -124,6 +127,23 @@ impl Config {
                 })?
             }
             _ => DEFAULT_REVIEW_THRESHOLD_MINOR,
+        };
+
+        let withdrawal_signature_threshold = match env::var("WITHDRAWAL_SIGNATURE_THRESHOLD") {
+            Ok(value) if !value.trim().is_empty() => {
+                let threshold: i128 = value.trim().parse().map_err(|_| ConfigError {
+                    name: "WITHDRAWAL_SIGNATURE_THRESHOLD",
+                    reason: format!("expected a whole asset amount, got {value:?}"),
+                })?;
+                if threshold < 0 {
+                    return Err(ConfigError {
+                        name: "WITHDRAWAL_SIGNATURE_THRESHOLD",
+                        reason: format!("must not be negative, got {value:?}"),
+                    });
+                }
+                threshold
+            }
+            _ => DEFAULT_WITHDRAWAL_SIGNATURE_THRESHOLD,
         };
 
         let receipt_signing_key_id = match env::var("RECEIPT_SIGNING_KEY_ID") {
@@ -205,6 +225,7 @@ impl Config {
             stellar_anchor_home_domain: env::var("STELLAR_ANCHOR_HOME_DOMAIN")
                 .unwrap_or_else(|_| "testanchor.stellar.org".to_owned()),
             withdrawal_review_threshold_minor,
+            withdrawal_signature_threshold,
             production_mode: env::var("ENGIPAY_ENV")
                 .is_ok_and(|v| v.trim().eq_ignore_ascii_case("production")),
             internal_api_token: env::var("INTERNAL_API_TOKEN")
@@ -242,6 +263,7 @@ impl Config {
             stellar_anchor_url: "https://testanchor.stellar.org".to_owned(),
             stellar_anchor_home_domain: "testanchor.stellar.org".to_owned(),
             withdrawal_review_threshold_minor: DEFAULT_REVIEW_THRESHOLD_MINOR,
+            withdrawal_signature_threshold: DEFAULT_WITHDRAWAL_SIGNATURE_THRESHOLD,
             production_mode: false,
             internal_api_token: Some("test-internal-token-do-not-use-in-production".to_owned()),
         }

@@ -144,7 +144,7 @@ fn nonce_from_message(message: &str) -> Option<String> {
 }
 
 /// EIP-191 `personal_sign` digest: keccak256 of the prefixed message.
-fn eip191_digest(message: &str) -> [u8; 32] {
+pub(crate) fn eip191_digest(message: &str) -> [u8; 32] {
     let mut hasher = Keccak256::new();
     hasher.update(b"\x19Ethereum Signed Message:\n");
     hasher.update(message.len().to_string().as_bytes());
@@ -154,7 +154,7 @@ fn eip191_digest(message: &str) -> [u8; 32] {
 
 /// The Ethereum address of a public key: the last 20 bytes of the keccak256
 /// hash of the uncompressed key without its 0x04 prefix.
-fn address_of(key: &VerifyingKey) -> String {
+pub(crate) fn address_of(key: &VerifyingKey) -> String {
     let point = key.to_encoded_point(false);
     let hash = Keccak256::digest(&point.as_bytes()[1..]);
     format!("0x{}", hex::encode(&hash[12..]))
@@ -162,7 +162,7 @@ fn address_of(key: &VerifyingKey) -> String {
 
 /// Recovers the lowercase address that signed `message`, or None when the
 /// signature is malformed or does not recover to any key.
-fn recover_address(message: &str, signature_hex: &str) -> Option<String> {
+pub(crate) fn recover_address(message: &str, signature_hex: &str) -> Option<String> {
     let bytes = hex::decode(signature_hex.strip_prefix("0x").unwrap_or(signature_hex)).ok()?;
     if bytes.len() != 65 {
         return None;

@@ -87,10 +87,26 @@ export interface Balance {
 }
 
 export interface WithdrawalRequest {
-  user_id: string
   amount: number
   estimated_network_fee: number
   destination: string
+  asset: string
+  chain: string
+}
+
+export interface WithdrawalSignatureProof {
+  nonce: string
+  signature?: string
+  transaction?: string
+}
+
+export interface WithdrawalChallenge {
+  requires_signature: boolean
+  nonce: string | null
+  wallet: string | null
+  message: string | null
+  transaction: string | null
+  network_passphrase: string | null
 }
 
 export interface WithdrawalResponse {
@@ -99,6 +115,56 @@ export interface WithdrawalResponse {
   amount: number
   estimated_network_fee: number
   status: string
+  receipt: unknown
+}
+
+export const WITHDRAWAL_FINAL_STATUSES = ["completed", "failed", "cancelled"] as const
+
+export type WithdrawalFinalStatus = (typeof WITHDRAWAL_FINAL_STATUSES)[number]
+
+export type WithdrawalStatus =
+  | "pending"
+  | "held"
+  | "processing"
+  | WithdrawalFinalStatus
+
+export interface Withdrawal {
+  id: string
+  amount: number
+  estimated_network_fee: number
+  status: WithdrawalStatus
+  destination: string
+  tx_hash?: string | null
+  cooling_off_until?: string | null
+}
+
+export async function requestWithdrawalChallenge(
+  request: WithdrawalRequest
+): Promise<WithdrawalChallenge> {
+  const result = await apiRequest<WithdrawalChallenge>("/v1/withdrawals/challenge", {
+    method: "POST",
+    body: JSON.stringify(request),
+  })
+  if (!result) throw new Error("API did not return a withdrawal challenge.")
+  return result
+}
+
+export async function createWithdrawal(
+  request: WithdrawalRequest,
+  proof?: WithdrawalSignatureProof
+): Promise<WithdrawalResponse> {
+  const result = await apiRequest<WithdrawalResponse>("/v1/withdrawals", {
+    method: "POST",
+    body: JSON.stringify({ ...request, ...(proof ? { proof } : {}) }),
+  })
+  if (!result) throw new Error("API did not return a withdrawal.")
+  return result
+}
+
+export async function getWithdrawal(id: string): Promise<Withdrawal> {
+  const result = await apiRequest<Withdrawal>(`/v1/withdrawals/${id}`)
+  if (!result) throw new Error("API did not return a withdrawal.")
+  return result
 }
 
 export interface TransferRequest {

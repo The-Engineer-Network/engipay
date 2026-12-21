@@ -5,7 +5,7 @@
 //! - `siwe.rs` verifies EIP-191 signed messages from Ethereum and EVM-compatible wallets
 //! - `stellar.rs` verifies SEP-10 signed transactions from Stellar
 mod nonce;
-mod siwe;
+pub(crate) mod siwe;
 mod stellar;
 mod user;
 

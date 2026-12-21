@@ -2,7 +2,7 @@
 
 import Link from "next/link"
 import { usePathname } from "next/navigation"
-import { Home, Receipt, QrCode, Settings } from "lucide-react"
+import { Banknote, Home, Receipt, QrCode, Settings } from "lucide-react"
 import { cn } from "@/lib/utils"
 
 const LEFT = [
@@ -10,7 +10,10 @@ const LEFT = [
   { href: "/activity", label: "Activity", icon: Receipt },
 ] as const
 
-const RIGHT = [{ href: "/settings", label: "Settings", icon: Settings }] as const
+const RIGHT = [
+  { href: "/withdrawals", label: "Withdraw", icon: Banknote },
+  { href: "/settings", label: "Settings", icon: Settings },
+] as const
 
 /**
  * Phone navigation. Scanning sits in the middle as a raised button because it
@@ -21,7 +24,9 @@ export function BottomNav() {
   const pathname = usePathname()
 
   const item = (href: string, label: string, Icon: typeof Home) => {
-    const active = pathname === href
+    const active = href === "/withdrawals"
+      ? pathname.startsWith("/withdrawals")
+      : pathname === href
     return (
       <Link
         key={href}

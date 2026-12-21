@@ -149,6 +149,15 @@ curl -X POST http://127.0.0.1:8081/internal/estimate-fee \
 The caller and the chain service must therefore use the same
 `CHAIN_INTERNAL_TOKEN` value.
 
+## Large withdrawal wallet confirmation
+
+The API requires a fresh wallet signature for withdrawals whose amount is
+strictly greater than `WITHDRAWAL_SIGNATURE_THRESHOLD` whole units of the
+withdrawn asset. The default is `100`; for example, set
+`WITHDRAWAL_SIGNATURE_THRESHOLD=500` to require confirmation above 500 units.
+The threshold applies in each asset's units and is independent of the
+USDC-denominated manual-review threshold.
+
 ---
 
 ## 🧪 Testing Rules for Contributors

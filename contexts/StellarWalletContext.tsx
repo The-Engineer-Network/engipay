@@ -69,6 +69,7 @@ interface StellarWalletContextType {
   connectStellarWalletConnect: () => Promise<PendingWalletConnect>
   disconnectStellar: () => void
   refetchStellarBalances: () => void
+  signStellarChallenge: (transaction: string, networkPassphrase: string) => Promise<string>
   /** Builds, signs in the wallet and submits. Resolves with the transaction hash. */
   sendStellarPayment: (input: StellarSendInput) => Promise<{ hash: string; createsAccount: boolean }>
 }
@@ -319,6 +320,34 @@ export function StellarWalletProvider({ children }: { children: ReactNode }) {
     void queryClient.invalidateQueries({ queryKey: ["stellar-balances"] })
   }, [queryClient])
 
+  const signStellarChallenge = useCallback(
+    async (transaction: string, networkPassphrase: string) => {
+      if (!stellarAddress || !connection) throw new Error("Connect a Stellar wallet to confirm.")
+      if (networkPassphrase !== stellarNetwork.passphrase) {
+        throw new Error(`Switch your wallet to ${stellarNetwork.label}, then try again.`)
+      }
+
+      if (connection.kind === "extension") {
+        const api = await freighter()
+        const signed = await api.signTransaction(transaction, {
+          networkPassphrase,
+          address: stellarAddress,
+        })
+        if (signed.error || !signed.signedTxXdr) {
+          throw new Error(signed.error?.message ?? "Freighter could not sign the withdrawal.")
+        }
+        return signed.signedTxXdr
+      }
+
+      if (connection.session.chain !== STELLAR_WC_CHAIN) {
+        throw new Error(`Switch your wallet to ${stellarNetwork.label}, then connect again.`)
+      }
+      const { signWithWalletConnect } = await walletConnect()
+      return signWithWalletConnect(connection.session, transaction)
+    },
+    [connection, stellarAddress]
+  )
+
   const sendStellarPayment = useCallback(
     async (input: StellarSendInput) => {
       if (!stellarAddress || !connection) throw new Error("Connect a Stellar wallet to send.")
@@ -395,6 +424,7 @@ export function StellarWalletProvider({ children }: { children: ReactNode }) {
       connectStellarWalletConnect,
       disconnectStellar,
       refetchStellarBalances,
+      signStellarChallenge,
       sendStellarPayment,
     }),
     [
@@ -410,6 +440,7 @@ export function StellarWalletProvider({ children }: { children: ReactNode }) {
       connectStellarWalletConnect,
       disconnectStellar,
       refetchStellarBalances,
+      signStellarChallenge,
       sendStellarPayment,
     ]
   )

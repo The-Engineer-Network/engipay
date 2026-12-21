@@ -5,6 +5,7 @@
 
 pub mod jwt;
 pub mod stellar;
+pub mod withdrawal;
 
 pub use jwt::{AuthError, Claims};
 pub use stellar::validate_challenge;

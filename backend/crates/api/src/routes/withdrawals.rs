@@ -11,9 +11,9 @@ use uuid::Uuid;
 
 use crate::{
     AppState,
-    auth::AuthUser,
+    auth::withdrawal as withdrawal_auth,
     error::{ApiError, LedgerError},
-    middleware::auth::AuthUser,
+    routes::auth::AuthUser,
     services::cooling_off,
     services::destination_screen::ScreenResult,
     services::receipts::{Receipt, ReceiptType, SignedReceipt},
@@ -22,6 +22,7 @@ use crate::{
 
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/withdrawals/challenge", post(create_withdrawal_challenge))
         .route("/withdrawals", post(create_withdrawal))
         .route("/withdrawals/{id}", get(get_withdrawal))
 }
@@ -36,6 +37,28 @@ pub struct CreateWithdrawalRequest {
     pub asset: String,
     /// Chain the withdrawal is sent on, e.g. `stellar`, `base`, `bitcoin`.
     pub chain: String,
+    #[serde(default)]
+    pub proof: Option<WithdrawalSignatureProof>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WithdrawalSignatureProof {
+    pub nonce: String,
+    #[serde(default)]
+    pub signature: Option<String>,
+    #[serde(default)]
+    pub transaction: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WithdrawalChallengeResponse {
+    pub requires_signature: bool,
+    pub nonce: Option<String>,
+    pub wallet: Option<String>,
+    pub message: Option<String>,
+    pub transaction: Option<String>,
+    pub network_passphrase: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -87,11 +110,7 @@ fn validate_destination_for_chain(destination: &str, chain: Chain) -> Result<(),
                 && dest.starts_with("0x")
                 && dest[2..].chars().all(|c| c.is_ascii_hexdigit())
         }
-        Chain::Bitcoin => {
-            dest.starts_with("bc1")
-                || dest.starts_with('1')
-                || dest.starts_with('3')
-        }
+        Chain::Bitcoin => dest.starts_with("bc1") || dest.starts_with('1') || dest.starts_with('3'),
     };
     if !valid {
         return Err(ApiError::from(LedgerError::InvalidDestination));
@@ -117,6 +136,105 @@ pub struct WithdrawalResponse {
 /// withdrawal.
 pub fn withdrawal_hold_reference(withdrawal_id: Uuid) -> String {
     format!("withdrawal:{withdrawal_id}")
+}
+
+fn validate_withdrawal_request(
+    payload: &CreateWithdrawalRequest,
+) -> Result<(Asset, Chain), ApiError> {
+    if payload.amount <= 0 || payload.estimated_network_fee < 0 {
+        return Err(ApiError::from(LedgerError::InvalidAmount));
+    }
+    let (asset, chain) = parse_asset_chain(&payload.asset, &payload.chain)?;
+    validate_destination_for_chain(&payload.destination, chain)?;
+    Ok((asset, chain))
+}
+
+fn withdrawal_requires_signature(
+    payload: &CreateWithdrawalRequest,
+    asset: Asset,
+    threshold_whole_units: i128,
+) -> Result<bool, ApiError> {
+    withdrawal_auth::requires_wallet_signature(payload.amount, asset, threshold_whole_units)
+        .ok_or_else(|| {
+            ApiError::Internal(anyhow::anyhow!(
+                "withdrawal signature threshold is too large to convert"
+            ))
+        })
+}
+
+pub async fn create_withdrawal_challenge(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(payload): Json<CreateWithdrawalRequest>,
+) -> Result<Json<WithdrawalChallengeResponse>, ApiError> {
+    let claims = auth.verify(state.config.jwt_secret.as_bytes())?;
+    let (asset, chain) = validate_withdrawal_request(&payload)?;
+    if !withdrawal_requires_signature(&payload, asset, state.config.withdrawal_signature_threshold)?
+    {
+        return Ok(Json(WithdrawalChallengeResponse {
+            requires_signature: false,
+            nonce: None,
+            wallet: None,
+            message: None,
+            transaction: None,
+            network_passphrase: None,
+        }));
+    }
+
+    let pool = state
+        .database
+        .as_ref()
+        .ok_or(ApiError::DatabaseUnavailable)?;
+    let nonce = Uuid::new_v4().simple().to_string();
+    let message = withdrawal_auth::withdrawal_message(
+        &claims.wallet,
+        asset,
+        chain,
+        payload.amount,
+        payload.estimated_network_fee,
+        &payload.destination,
+        &nonce,
+    );
+    let signed_message_hash = withdrawal_auth::message_hash(&message);
+
+    let (message, transaction, network_passphrase) = if claims.wallet.starts_with("0x") {
+        (Some(message), None, None)
+    } else {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| ApiError::Internal(anyhow::anyhow!("system time is invalid")))?
+            .as_secs();
+        let transaction =
+            withdrawal_auth::build_stellar_challenge(&claims.wallet, signed_message_hash, now)
+                .ok_or_else(|| {
+                    ApiError::BadRequest("session wallet is not a valid Stellar account".to_owned())
+                })?;
+        (
+            None,
+            Some(transaction),
+            Some(withdrawal_auth::STELLAR_NETWORK_PASSPHRASE.to_owned()),
+        )
+    };
+
+    sqlx::query(
+        "INSERT INTO withdrawal_signature_nonces (nonce, user_id, message_hash, expires_at) \
+         VALUES ($1, $2, $3, now() + interval '5 minutes')",
+    )
+    .bind(&nonce)
+    .bind(claims.sub)
+    .bind(signed_message_hash.as_slice())
+    .execute(pool)
+    .await
+    .map_err(|e| ApiError::Internal(anyhow::anyhow!("failed to store withdrawal nonce: {e}")))?;
+
+    Ok(Json(WithdrawalChallengeResponse {
+        requires_signature: true,
+        nonce: Some(nonce),
+        wallet: Some(claims.wallet),
+        message,
+        transaction,
+        network_passphrase,
+    }))
 }
 
 /// Returns `true` when `destination` matches one of the configured EngiPay
@@ -148,21 +266,20 @@ fn is_custody_address(destination: &str, state: &AppState) -> bool {
 
 pub async fn create_withdrawal(
     State(state): State<AppState>,
-    user: AuthUser,
+    auth: AuthUser,
     Json(payload): Json<CreateWithdrawalRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let user_id = user.user_id;
-    if payload.amount <= 0 {
-        return Err(ApiError::from(LedgerError::InvalidAmount));
-    }
-    if payload.estimated_network_fee < 0 {
-        return Err(ApiError::from(LedgerError::InvalidAmount));
-    }
+    let claims = auth.verify(state.config.jwt_secret.as_bytes())?;
+    let user_id = claims.sub;
 
     // Validate the requested asset/chain pair and the destination for that
     // chain before any hold is placed.
-    let (asset, chain) = parse_asset_chain(&payload.asset, &payload.chain)?;
-    validate_destination_for_chain(&payload.destination, chain)?;
+    let (asset, chain) = validate_withdrawal_request(&payload)?;
+    let signature_required = withdrawal_requires_signature(
+        &payload,
+        asset,
+        state.config.withdrawal_signature_threshold,
+    )?;
 
     // Screen the destination against the block list *before* any hold is
     // placed. A blocked address is rejected with 400 Bad Request so no funds
@@ -180,6 +297,51 @@ pub async fn create_withdrawal(
     if is_custody_address(&payload.destination, &state) {
         return Err(ApiError::from(LedgerError::InvalidDestination));
     }
+
+    let signature_nonce = if signature_required {
+        let proof = payload
+            .proof
+            .as_ref()
+            .ok_or_else(|| ApiError::Unauthorized("fresh wallet signature required".to_owned()))?;
+        let message = withdrawal_auth::withdrawal_message(
+            &claims.wallet,
+            asset,
+            chain,
+            payload.amount,
+            payload.estimated_network_fee,
+            &payload.destination,
+            &proof.nonce,
+        );
+        let signed_message_hash = withdrawal_auth::message_hash(&message);
+        let valid = if claims.wallet.starts_with("0x") {
+            proof.transaction.is_none()
+                && proof.signature.as_deref().is_some_and(|signature| {
+                    withdrawal_auth::verify_evm_signature(&claims.wallet, &message, signature)
+                })
+        } else {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| ApiError::Internal(anyhow::anyhow!("system time is invalid")))?
+                .as_secs();
+            proof.signature.is_none()
+                && proof.transaction.as_deref().is_some_and(|transaction| {
+                    withdrawal_auth::verify_stellar_challenge(
+                        &claims.wallet,
+                        signed_message_hash,
+                        transaction,
+                        now,
+                    )
+                })
+        };
+        if !valid {
+            return Err(ApiError::Unauthorized(
+                "wallet signature does not match this withdrawal".to_owned(),
+            ));
+        }
+        Some((proof.nonce.as_str(), signed_message_hash))
+    } else {
+        None
+    };
 
     // Total that must be locked: principal plus the estimated network fee.
     let required_total = payload
@@ -203,9 +365,8 @@ pub async fn create_withdrawal(
 
     // Check if withdrawal requires manual review. The threshold is parsed once
     // at startup and read from the shared config here.
-    let review_config = withdrawal_review::ReviewConfig::new(
-        state.config.withdrawal_review_threshold_usdc,
-    );
+    let review_config =
+        withdrawal_review::ReviewConfig::new(state.config.withdrawal_review_threshold_minor);
     let review_decision = withdrawal_review::check_withdrawal(
         engipay_core::Money::from_minor(asset, i128::from(payload.amount)),
         &review_config,
@@ -223,7 +384,7 @@ pub async fn create_withdrawal(
     // Daily velocity limit: refuse before the withdrawal (and its hold) is created.
     crate::services::flow_limits::check_outflow_velocity(
         &pool,
-        engipay_core::UserId::from_uuid(payload.user_id),
+        engipay_core::UserId::from_uuid(user_id),
         engipay_core::Money::from_minor(engipay_core::Asset::Usdc, i128::from(payload.amount)),
         state.config.tier_0_daily_limit_minor,
     )
@@ -238,6 +399,28 @@ pub async fn create_withdrawal(
         .begin()
         .await
         .map_err(|e| ApiError::Internal(anyhow::anyhow!("failed to begin transaction: {}", e)))?;
+
+    if let Some((nonce, signed_message_hash)) = signature_nonce {
+        let consumed = sqlx::query(
+            "UPDATE withdrawal_signature_nonces \
+             SET consumed_at = now() \
+             WHERE nonce = $1 AND user_id = $2 AND message_hash = $3 \
+               AND consumed_at IS NULL AND expires_at > now()",
+        )
+        .bind(nonce)
+        .bind(user_id)
+        .bind(signed_message_hash.as_slice())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            ApiError::Internal(anyhow::anyhow!("failed to consume withdrawal nonce: {e}"))
+        })?;
+        if consumed.rows_affected() != 1 {
+            return Err(ApiError::Unauthorized(
+                "withdrawal signature nonce is unknown, expired, or already used".to_owned(),
+            ));
+        }
+    }
 
     let ledger = engipay_ledger::PostgresLedgerStore::new(pool.clone());
     ledger
@@ -265,7 +448,7 @@ pub async fn create_withdrawal(
     .bind(payload.estimated_network_fee)
     .bind(&payload.destination)
     .bind(asset.symbol())
-    .bind(chain.to_string())
+    .bind(withdrawal_auth::chain_name(chain))
     .bind(&hold_ref)
     .bind(&status)
     .bind(cooling_off_until)
@@ -308,9 +491,10 @@ pub async fn create_withdrawal(
 
 pub async fn get_withdrawal(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<axum::response::Response, ApiError> {
+    let claims = auth.verify(state.config.jwt_secret.as_bytes())?;
     let pool = state
         .database
         .as_ref()
@@ -333,15 +517,23 @@ pub async fn get_withdrawal(
     .await
     .map_err(|e| ApiError::Internal(anyhow::anyhow!("failed to load withdrawal: {}", e)))?;
 
-    let (id, user_id, amount, estimated_network_fee, destination, status, cooling_off_until, tx_hash) =
-        match row {
-            Some(row) => row,
-            None => return Err(ApiError::NotFound),
-        };
+    let (
+        id,
+        user_id,
+        amount,
+        estimated_network_fee,
+        destination,
+        status,
+        cooling_off_until,
+        tx_hash,
+    ) = match row {
+        Some(row) => row,
+        None => return Err(ApiError::NotFound),
+    };
 
     // Withdrawals belonging to another user are indistinguishable from missing
     // ones so their existence is not leaked.
-    if user_id != user.id {
+    if user_id != claims.sub {
         return Err(ApiError::NotFound);
     }
 
@@ -642,7 +834,9 @@ mod tests {
             serde_json::json!({
                 "amount": 1_000,
                 "estimated_network_fee": 25,
-                "destination": "0xSomeOtherUserAddress",
+                "destination": "0x1111111111111111111111111111111111111111",
+                "asset": "USDC",
+                "chain": "base",
             })
             .to_string(),
         )
@@ -665,6 +859,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn large_withdrawal_without_wallet_signature_returns_401_before_database_access() {
+        let user_id = Uuid::new_v4();
+        let token = crate::auth::jwt::create_token(
+            user_id,
+            "0x1111111111111111111111111111111111111111".to_owned(),
+            b"test-secret-do-not-use-in-production",
+        )
+        .unwrap();
+        let response = test_app()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/withdrawals")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::from(
+                        serde_json::json!({
+                            "amount": 1_000_000_001_i64,
+                            "estimated_network_fee": 25,
+                            "destination": "0x1111111111111111111111111111111111111112",
+                            "asset": "USDC",
+                            "chain": "base",
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
     async fn create_withdrawal_ignores_user_id_in_body() {
         // A body-supplied `user_id` must not be accepted as the account
         // selector: the request is still unauthenticated and rejected.
@@ -679,7 +906,9 @@ mod tests {
                             "user_id": Uuid::new_v4(),
                             "amount": 1_000,
                             "estimated_network_fee": 25,
-                            "destination": "0xSomeOtherUserAddress",
+                            "destination": "0x1111111111111111111111111111111111111111",
+                            "asset": "USDC",
+                            "chain": "base",
                         })
                         .to_string(),
                     ))
@@ -695,11 +924,17 @@ mod tests {
         let payload: CreateWithdrawalRequest = serde_json::from_value(serde_json::json!({
             "amount": 1_000,
             "estimated_network_fee": 25,
-            "destination": "0xSomeOtherUserAddress",
+            "destination": "0x1111111111111111111111111111111111111111",
+            "asset": "USDC",
+            "chain": "base",
         }))
         .expect("valid request");
         assert_eq!(payload.amount, 1_000);
         assert_eq!(payload.estimated_network_fee, 25);
-        assert_eq!(payload.destination, "0xSomeOtherUserAddress");
+        assert_eq!(
+            payload.destination,
+            "0x1111111111111111111111111111111111111111"
+        );
+        assert!(payload.proof.is_none());
     }
 }
