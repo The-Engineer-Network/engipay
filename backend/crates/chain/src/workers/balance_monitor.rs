@@ -83,6 +83,7 @@ impl BalanceMonitorWorker {
         keys.extend(self.floors.keys().cloned());
         keys.extend(queued.keys().cloned());
         for (chain, asset) in keys {
+            if !balances.contains_key(&(chain.clone(), asset.clone())) { continue; }
             let balance = *balances.get(&(chain.clone(), asset.clone())).unwrap_or(&0);
             let floor = *self.floors.get(&(chain.clone(), asset.clone())).unwrap_or(&0);
             let exposure = *queued.get(&(chain.clone(), asset.clone())).unwrap_or(&0);
