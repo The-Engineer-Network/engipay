@@ -356,7 +356,13 @@ async fn watch() -> anyhow::Result<()> {
         let worker = BalanceMonitorWorker::new(monitor_pool.clone(), stellar.clone(), monitor_base, monitor_bitcoin);
         let token = shutdown.clone();
         tokio::spawn(async move {
-            worker.run(token).await;
+            let interval = env::var("HOT_WALLET_MONITOR_INTERVAL_SECONDS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|seconds| *seconds > 0)
+                .map(Duration::from_secs)
+                .unwrap_or(engipay_chain::workers::balance_monitor::DEFAULT_INTERVAL);
+            worker.run(interval, token).await;
         });
         info!("hot-wallet balance monitor started");
     }
