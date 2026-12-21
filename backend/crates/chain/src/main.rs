@@ -28,6 +28,7 @@ use engipay_chain::stellar::soroban::{
     DEFAULT_SOROBAN_POLL, SOROBAN_CHAIN_KEY, watch_soroban_transfers,
 };
 use engipay_chain::stellar::{StellarClient, StellarConfig, StellarNetwork};
+use engipay_chain::workers::balance_monitor::BalanceMonitorWorker;
 use engipay_chain::workers::reconcile::{DEFAULT_INTERVAL as RECONCILE_INTERVAL, ReconcileWorker};
 use engipay_chain::workers::withdrawal::{
     DEFAULT_POLL_INTERVAL, StellarWithdrawalSender, WithdrawalWorker,
@@ -332,6 +333,63 @@ async fn watch() -> anyhow::Result<()> {
                 "reconciliation worker started"
             );
         }
+    }
+
+    // Start the hot-wallet monitor alongside reconciliation. Each monitor
+    // client is independent of the deposit watcher so balance polling cannot
+    // interfere with deposit ingestion.
+    if let Some(ref monitor_pool) = pool {
+        let monitor_base = match (env::var("BASE_RPC_URL"), env::var("BASE_CUSTODY_ADDRESS")) {
+            (Ok(rpc), Ok(addresses)) => {
+                let addresses: Vec<String> = addresses
+                    .split(',')
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                engipay_chain::evm::BaseClient::new(
+                    engipay_chain::evm::BaseNetwork::Base,
+                    rpc,
+                    &addresses,
+                )
+                .ok()
+            }
+            _ => None,
+        };
+        let monitor_bitcoin = match (
+            env::var("BITCOIN_ESPLORA_URL"),
+            env::var("BITCOIN_CUSTODY_ADDRESS"),
+        ) {
+            (Ok(url), Ok(addresses)) => {
+                let addresses: Vec<String> = addresses
+                    .split(',')
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                Some(engipay_chain::bitcoin::BitcoinEsploraClient::new(
+                    url,
+                    engipay_chain::bitcoin::UtxoWatcher::new(),
+                    addresses,
+                ))
+            }
+            _ => None,
+        };
+        let worker = BalanceMonitorWorker::new(
+            monitor_pool.clone(),
+            stellar.clone(),
+            monitor_base,
+            monitor_bitcoin,
+        );
+        let token = shutdown.clone();
+        tokio::spawn(async move {
+            let interval = env::var("HOT_WALLET_MONITOR_INTERVAL_SECONDS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|seconds| *seconds > 0)
+                .map(Duration::from_secs)
+                .unwrap_or(engipay_chain::workers::balance_monitor::DEFAULT_INTERVAL);
+            worker.run(interval, token).await;
+        });
+        info!("hot-wallet balance monitor started");
     }
 
     // ── Base (EVM) deposit watcher ──────────────────────────────────────────
