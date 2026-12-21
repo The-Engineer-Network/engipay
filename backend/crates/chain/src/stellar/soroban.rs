@@ -33,11 +33,17 @@
 //! * `amount` ≤ 0 → refused.
 //! * Failed events or events with a missing ledger field → refused.
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use engipay_core::{Asset, Chain, Money};
 use serde::Deserialize;
-use tracing::{error, warn};
+use tokio_util::sync::CancellationToken;
+use tracing::{error, info, warn};
 
+use super::cursor::CursorStore;
 use super::network::StellarNetwork;
+use crate::deposit_creditor::DepositCreditor;
 use crate::{ChainError, ObservedDeposit};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -94,6 +100,11 @@ pub struct RpcEvent {
     pub contract_id: String,
     /// Ledger sequence in which this event was emitted.
     pub ledger: u64,
+    /// Hash of the transaction that emitted the event, when the RPC reports
+    /// it. Lets the watcher share Horizon's idempotency key for the same
+    /// payment. Absent in older RPC responses.
+    #[serde(default, alias = "transactionId")]
+    pub transaction_hash: Option<String>,
     /// Topics as a list of ScVal-encoded values.
     /// XDR format is chosen with `xdrFormat = "json"` to avoid base64 parsing.
     #[serde(default)]
@@ -369,8 +380,18 @@ pub fn deposit_from_event(
         .and_then(|behind| behind.checked_add(1))
         .map_or(0, |count| u32::try_from(count).unwrap_or(u32::MAX));
 
-    // Deduplicate: the event ID is a stable, unique, network-level identifier.
-    let reference = format!("soroban:{}", event.id);
+    // Idempotency key. When the RPC reports the payment's transaction hash,
+    // use Horizon's `stellar:<tx hash>` scheme so a transfer observed by both
+    // watchers credits exactly once; otherwise fall back to the event id,
+    // which is itself stable and unique per network event.
+    let reference = match event
+        .transaction_hash
+        .as_deref()
+        .filter(|hash| !hash.trim().is_empty())
+    {
+        Some(hash) => format!("stellar:{hash}"),
+        None => format!("soroban:{}", event.id),
+    };
 
     Ok(ObservedDeposit {
         money,
@@ -500,6 +521,183 @@ fn parse_i128(val: &serde_json::Value) -> Option<i128> {
     // Combine: high 64 bits (signed) and low 64 bits (unsigned).
     let result = ((hi as i128) << 64) | (lo as u128 as i128);
     Some(result)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Watcher loop
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Persisted-cursor key for the Soroban transfer watcher. Separate from
+/// [`super::cursor::STELLAR_CHAIN_KEY`] so the Horizon and Soroban watchers
+/// resume independently.
+pub const SOROBAN_CHAIN_KEY: &str = "stellar_soroban";
+
+/// How often the watcher polls `getEvents` when no override is configured.
+pub const DEFAULT_SOROBAN_POLL: Duration = Duration::from_secs(5);
+
+/// Calls `getLatestLedger` on the Stellar RPC endpoint.
+pub async fn latest_ledger(http: &reqwest::Client, rpc_url: &str) -> Result<u64, ChainError> {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getLatestLedger",
+    });
+    let response = http
+        .post(rpc_url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|error| ChainError::Unavailable(format!("Stellar RPC unreachable: {error}")))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(ChainError::Unavailable(format!(
+            "Stellar RPC returned {status}"
+        )));
+    }
+    let parsed: serde_json::Value = response.json().await.map_err(|error| {
+        ChainError::Unavailable(format!("Stellar RPC response unreadable: {error}"))
+    })?;
+    parse_latest_ledger(&parsed).ok_or_else(|| {
+        ChainError::Unavailable(
+            "Stellar RPC getLatestLedger response had no latestLedger".to_owned(),
+        )
+    })
+}
+
+/// Reads `result.latestLedger` out of a JSON-RPC response body.
+fn parse_latest_ledger(body: &serde_json::Value) -> Option<u64> {
+    body.get("result")?.get("latestLedger")?.as_u64()
+}
+
+/// Polls `getEvents` for USDC SAC transfers to `custody` and hands every
+/// observed deposit to the same [`DepositCreditor`] the Horizon watcher uses,
+/// so idempotency is shared: a transfer seen by both paths is credited once.
+///
+/// The cursor is persisted under [`SOROBAN_CHAIN_KEY`] after each poll, and
+/// each poll re-scans from the last seen ledger so a crash between crediting
+/// and advancing the cursor cannot lose a deposit.
+pub async fn watch_soroban_transfers(
+    http: &reqwest::Client,
+    rpc_url: &str,
+    network: StellarNetwork,
+    custody: &str,
+    cursor: Option<CursorStore>,
+    creditor: Option<Arc<DepositCreditor>>,
+    shutdown: CancellationToken,
+    poll: Duration,
+) {
+    let mut from_ledger = if let Ok(value) = std::env::var("SOROBAN_START_LEDGER") {
+        match value.parse::<u64>() {
+            Ok(ledger) => ledger,
+            Err(error) => {
+                warn!(%error, "SOROBAN_START_LEDGER is not a ledger number; starting at the tip");
+                match latest_ledger(http, rpc_url).await {
+                    Ok(tip) => tip,
+                    Err(error) => {
+                        error!(%error, "could not read the Soroban tip; watcher stopping");
+                        return;
+                    }
+                }
+            }
+        }
+    } else if let Some(store) = &cursor {
+        match store.load(SOROBAN_CHAIN_KEY).await {
+            Ok(Some(saved)) => match saved.trim().parse::<u64>() {
+                Ok(ledger) => ledger,
+                Err(error) => {
+                    warn!(%error, reference = %saved, "stored Soroban cursor is corrupt; restarting at the tip");
+                    latest_ledger(http, rpc_url).await.unwrap_or(0)
+                }
+            },
+            Ok(None) => latest_ledger(http, rpc_url).await.unwrap_or(0),
+            Err(error) => {
+                warn!(%error, "could not load the Soroban cursor; starting at the tip");
+                latest_ledger(http, rpc_url).await.unwrap_or(0)
+            }
+        }
+    } else {
+        match latest_ledger(http, rpc_url).await {
+            Ok(tip) => tip,
+            Err(error) => {
+                error!(%error, "could not read the Soroban tip; watcher stopping");
+                return;
+            }
+        }
+    };
+
+    info!(
+        network = ?network,
+        custody = %custody,
+        from_ledger = from_ledger,
+        creditor_enabled = creditor.is_some(),
+        poll_secs = poll.as_secs(),
+        "watching Soroban USDC transfers"
+    );
+
+    let mut ticker = tokio::time::interval(poll);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => {
+                info!("Soroban transfer watcher shutting down");
+                return;
+            }
+            _ = ticker.tick() => {}
+        }
+
+        let latest = match latest_ledger(http, rpc_url).await {
+            Ok(latest) => latest,
+            Err(error) => {
+                warn!(%error, "Soroban tip unavailable; retrying next poll");
+                continue;
+            }
+        };
+
+        let deposits = match soroban_deposits_since(
+            http,
+            rpc_url,
+            network,
+            custody,
+            from_ledger,
+            latest,
+        )
+        .await
+        {
+            Ok(deposits) => deposits,
+            Err(error) => {
+                warn!(%error, "Soroban getEvents failed; retrying next poll");
+                continue;
+            }
+        };
+
+        for deposit in deposits {
+            match &creditor {
+                Some(creditor) => {
+                    creditor.process(deposit).await;
+                }
+                None => {
+                    info!(
+                        reference = %deposit.reference,
+                        amount = %deposit.money,
+                        "Soroban transfer observed (no ledger configured)"
+                    );
+                }
+            }
+        }
+
+        if let Some(store) = &cursor {
+            if let Err(error) = store
+                .save(SOROBAN_CHAIN_KEY, &from_ledger.to_string())
+                .await
+            {
+                warn!(%error, "could not persist the Soroban cursor; will retry next poll");
+            }
+        }
+
+        // Resume at the tip. Re-scanning the tip ledger is safe: the shared
+        // creditor idempotency key absorbs anything credited already.
+        from_ledger = latest;
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -820,5 +1018,54 @@ pub mod tests {
         let deposit =
             deposit_from_event(&event, &g_account(1), StellarNetwork::Testnet, 100).unwrap();
         assert_eq!(deposit.confirmations, 1);
+    }
+    // ── Watcher wiring (#826) ──────────────────────────────────────────────────
+
+    #[test]
+    fn transfer_with_a_reported_transaction_hash_uses_the_horizon_reference() {
+        let custody = g_account(1);
+        let event = transfer_event(serde_json::json!({
+            "transactionHash": "5d3f2fabc123"
+        }));
+        let deposit = deposit_from_event(&event, &custody, StellarNetwork::Testnet, 105).unwrap();
+        assert_eq!(deposit.reference, "stellar:5d3f2fabc123");
+    }
+
+    #[test]
+    fn transfer_without_a_transaction_hash_falls_back_to_the_event_id() {
+        let custody = g_account(1);
+        let event = transfer_event(serde_json::json!({
+            "transactionId": ""
+        }));
+        let deposit = deposit_from_event(&event, &custody, StellarNetwork::Testnet, 105).unwrap();
+        assert_eq!(deposit.reference, "soroban:0000000017408937983-0000000001");
+    }
+
+    #[test]
+    fn latest_ledger_is_read_from_the_json_rpc_result() {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "latestLedger": 42_949_672 }
+        });
+        assert_eq!(parse_latest_ledger(&body), Some(42_949_672));
+    }
+
+    #[test]
+    fn latest_ledger_is_absent_when_the_response_is_malformed() {
+        assert_eq!(parse_latest_ledger(&serde_json::json!({})), None);
+        assert_eq!(
+            parse_latest_ledger(&serde_json::json!({"result": {"latestLedger": "n/a"}})),
+            None
+        );
+        assert_eq!(
+            parse_latest_ledger(&serde_json::json!({"error": {"code": -32601}})),
+            None
+        );
+    }
+
+    #[test]
+    fn soroban_cursor_key_is_distinct_from_the_horizon_key() {
+        assert_ne!(SOROBAN_CHAIN_KEY, super::super::cursor::STELLAR_CHAIN_KEY);
     }
 }

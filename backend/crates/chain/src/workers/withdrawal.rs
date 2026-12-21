@@ -108,7 +108,6 @@ impl Default for FaultInjection {
     }
 }
 
-
 use engipay_core::{Asset, Chain, Money};
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
@@ -289,7 +288,9 @@ impl WithdrawalWorker {
                 DispatchOutcome::Ambiguous { .. } => &mut report.ambiguous,
             };
             *counter = counter.saturating_add(1);
-            if let Err(error) = record_outcome(&self.pool, id, &outcome).await {
+            if let Err(error) =
+                record_outcome(&self.pool, id, &outcome, &self.fault_injection).await
+            {
                 // The row stays in `broadcasting`, which is the safe place for
                 // it: nothing will sign it again without a human looking.
                 error!(%id, %error, ?outcome, "could not record withdrawal outcome");
@@ -508,6 +509,7 @@ pub async fn record_outcome(
     pool: &PgPool,
     id: Uuid,
     outcome: &DispatchOutcome,
+    fault_injection: &FaultInjection,
 ) -> Result<(), sqlx::Error> {
     let (status, tx_hash, reason) = match outcome {
         DispatchOutcome::Accepted { tx_hash } => {

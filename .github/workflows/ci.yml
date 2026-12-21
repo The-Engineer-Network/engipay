@@ -156,6 +156,14 @@ jobs:
           node-version: 22
           cache: npm
 
+      - name: Verify package-lock.json
+        run: |
+          echo "Checking package.json and package-lock.json are in sync..."
+          if ! npm ci --dry-run --ignore-scripts --no-fund; then
+            echo "::error::package-lock.json is out of sync with package.json. Run npm install with Node 22 and commit the updated lockfile."
+            exit 1
+          fi
+
       # --ignore-scripts: dependency install scripts never run in CI. The
       # September 2026 compromise spread through code that ran on install and build.
       - name: Install
@@ -171,6 +179,9 @@ jobs:
         run: npm run build
         env:
           NEXT_TELEMETRY_DISABLED: "1"
+          # Points API calls to the same origin as the test server so that
+          # Playwright's page.route() can intercept them in the EVM sign-in spec.
+          NEXT_PUBLIC_API_URL: "http://localhost:3100"
 
       - name: Install Chromium for browser tests
         run: npx playwright install --with-deps chromium
@@ -188,6 +199,8 @@ jobs:
     runs-on: ubuntu-latest
     needs: scan-config
     timeout-minutes: 30
+    env:
+      SQLX_OFFLINE: "true"
     defaults:
       run:
         working-directory: backend
@@ -222,6 +235,35 @@ jobs:
       - name: Dependency audit
         run: cargo deny check
 
+  monitoring:
+    name: Monitoring rules (promtool)
+    runs-on: ubuntu-latest
+    needs: scan-config
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install promtool
+        run: |
+          set -euo pipefail
+          PROM_VERSION=2.53.1
+          curl -fsSL "https://github.com/prometheus/prometheus/releases/download/v${PROM_VERSION}/prometheus-${PROM_VERSION}.linux-amd64.tar.gz" \
+            | tar -xz --strip-components=1 -C /usr/local/bin "prometheus-${PROM_VERSION}.linux-amd64/promtool"
+          promtool --version
+
+      - name: Check Prometheus alert rules
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(ops/monitoring/**/*.rules.yml ops/monitoring/**/*.rules.yaml)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "FAIL: no Prometheus rule files found under ops/monitoring/"
+            exit 1
+          fi
+          promtool check rules "${files[@]}"
+
   database:
     name: Ledger guarantees (Postgres)
     runs-on: ubuntu-latest
@@ -247,25 +289,26 @@ jobs:
           docker compose up -d --wait postgres
 
       - name: Reject reused migration numbers
-        run: |
-          set -euo pipefail
-          cd migrations
-          duplicates=$(ls -1 *.sql | sed -E 's/^([0-9]+).*/\1/' | sort | uniq -d)
-          if [ -n "$duplicates" ]; then
-            echo "FAIL: migration files share a numeric prefix:"
-            for prefix in $duplicates; do
-              echo "  version $prefix:"
-              ls -1 "${prefix}"_*.sql | sed 's/^/    /'
-            done
-            exit 1
-          fi
-          echo "All migration versions are unique."
+        run: bash ./scripts/verify-migrations.sh --check-prefixes
 
       - name: Verify migrations are idempotent
         run: bash ./scripts/verify-migrations.sh
 
       - name: Database refuses ledger corruption
         run: bash ./scripts/test-db-guarantees.sh
+
+      - name: Install sqlx-cli
+        run: |
+          if ! command -v cargo-sqlx >/dev/null 2>&1; then
+            cargo install sqlx-cli --no-default-features --features rustls,postgres --locked --version "^0.8"
+          fi
+
+      - name: Check sqlx offline query cache
+        run: |
+          sqlx migrate run --source migrations
+          cargo sqlx prepare --check --workspace
+        env:
+          DATABASE_URL: postgres://engipay:ci-only-not-a-secret@localhost:5432/engipay
 
       - name: Database-backed tests
         # --include-ignored runs the 50+ tests marked #[ignore = "requires DATABASE_URL"].
@@ -274,3 +317,27 @@ jobs:
         run: cargo test --workspace --locked -- --include-ignored
         env:
           DATABASE_URL: postgres://engipay:ci-only-not-a-secret@localhost:5432/engipay
+
+  backup-restore:
+    name: Backup and restore (Postgres)
+    runs-on: ubuntu-latest
+    needs: scan-config
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Start Postgres
+        run: |
+          echo "POSTGRES_PASSWORD=ci-only-not-a-secret" > .env
+          docker compose up -d --wait postgres
+
+      - name: Seed, back up, restore, verify ledger guarantees
+        run: bash ./scripts/test-backup-restore.sh
+        env:
+          POSTGRES_USER: engipay
+          POSTGRES_PASSWORD: ci-only-not-a-secret

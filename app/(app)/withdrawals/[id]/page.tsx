@@ -52,12 +52,14 @@ function timeUntil(iso: string): string {
 type BadgeVariant = "default" | "secondary" | "destructive" | "outline"
 
 const STATUS_CONFIG: Record<WithdrawalStatus, { label: string; variant: BadgeVariant }> = {
-  pending:    { label: "Pending",    variant: "secondary" },
-  held:       { label: "Held",       variant: "outline" },
-  processing: { label: "Processing", variant: "secondary" },
-  completed:  { label: "Completed",  variant: "default" },
-  failed:     { label: "Failed",     variant: "destructive" },
-  cancelled:  { label: "Cancelled",  variant: "destructive" },
+  pending_broadcast:     { label: "Pending",       variant: "secondary" },
+  cooling_off:           { label: "Cooling off",   variant: "outline" },
+  broadcasting:          { label: "Broadcasting",  variant: "secondary" },
+  broadcast_accepted:    { label: "Submitted",     variant: "secondary" },
+  confirmed:             { label: "Confirmed",     variant: "secondary" },
+  pending_manual_review: { label: "Manual review", variant: "outline" },
+  completed:             { label: "Completed",     variant: "default" },
+  failed:                { label: "Failed",        variant: "destructive" },
 }
 
 function StatusBadge({ status }: { status: WithdrawalStatus }) {
@@ -75,14 +77,14 @@ function StatusIcon({ status }: { status: WithdrawalStatus }) {
       </span>
     )
   }
-  if (status === "failed" || status === "cancelled") {
+  if (status === "failed") {
     return (
       <span className="flex h-14 w-14 items-center justify-center rounded-full bg-destructive/10 text-destructive">
         <XCircle className="h-7 w-7" aria-hidden="true" />
       </span>
     )
   }
-  if (status === "held") {
+  if (status === "cooling_off" || status === "pending_manual_review") {
     return (
       <span className="flex h-14 w-14 items-center justify-center rounded-full bg-amber-100 text-amber-600 dark:bg-amber-900/30 dark:text-amber-400">
         <Clock className="h-7 w-7" aria-hidden="true" />
@@ -269,7 +271,7 @@ export default function WithdrawalStatusPage() {
             </dl>
 
             {/* Cooling-off explanation when held */}
-            {withdrawal.status === "held" && withdrawal.cooling_off_until && (
+            {withdrawal.status === "cooling_off" && withdrawal.cooling_off_until && (
               <CoolingOffNotice coolingOffUntil={withdrawal.cooling_off_until} />
             )}
 
