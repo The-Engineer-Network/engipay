@@ -2,8 +2,8 @@
 //!
 //! Money is integer-only: fiat is held in its smallest unit (kobo for Naira,
 //! pesewa for Ghanaian cedi, cents for Kenyan shilling) and the asset in its
-//! smallest unit. The rate and fee come from configuration and are never
-//! invented here. With either one unset, no quote can be made.
+//! smallest unit. The rate comes from the fiat rate source; the fee is
+//! configured. Quotes never invent a fallback rate.
 
 /// How long a quote stays valid. Enforced by the database (`expires_at`), so
 /// the quote and the order check agree on the same clock.
