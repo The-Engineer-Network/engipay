@@ -640,16 +640,87 @@ export async function payPaymentRequest(
   })
 }
 
-/** POST /v1/withdrawals — submit a withdrawal with an Idempotency-Key. */
-export async function createWithdrawal(
-  req: WithdrawalRequest,
-  idempotencyKey: string
-): Promise<WithdrawalResponse> {
-  const result = await apiRequest<WithdrawalResponse>("/v1/withdrawals", {
-    method: "POST",
-    headers: { "Idempotency-Key": idempotencyKey },
-    body: JSON.stringify(req),
-  })
-  if (!result) throw new Error("API did not return a withdrawal response.")
+// ── KYC / identity verification (#857) ────────────────────────────────────────
+
+export interface KycSessionResponse {
+  provider_ref: string
+  redirect_url: string
+  /** Alias for redirect_url, used by older callers. */
+  url: string
+  tier: number
+  outcome: string
+}
+
+export interface LatestKycSession {
+  provider_ref: string
+  outcome: string
+  tier: number
+  tier_before: number
+  created_at: string
+}
+
+export interface KycStatus {
+  status: "unverified" | "pending" | "verified" | "rejected"
+  tier?: number
+  outcome?: string
+  provider_ref?: string
+  created_at?: string
+}
+
+/** POST /v1/kyc/session — start a KYC session and return the provider flow URL. */
+export async function startKycSession(): Promise<KycSessionResponse> {
+  const result = await apiRequest<{
+    provider_ref: string
+    redirect_url: string
+    tier: number
+    outcome: string
+  }>("/v1/kyc/session", { method: "POST" })
+  if (!result) throw new Error("API did not return a KYC session.")
+  return {
+    provider_ref: result.provider_ref,
+    redirect_url: result.redirect_url,
+    url: result.redirect_url,
+    tier: result.tier,
+    outcome: result.outcome,
+  }
+}
+
+/** GET /v1/kyc/session — the caller's latest KYC session. */
+export async function getKycSession(): Promise<LatestKycSession> {
+  const result = await apiRequest<LatestKycSession>("/v1/kyc/session")
+  if (!result) throw new Error("API did not return a KYC session.")
   return result
 }
+
+/** Back-compat alias used by older screens. */
+export async function getKycStatus(): Promise<KycStatus> {
+  try {
+    const session = await getKycSession()
+    const status =
+      session.outcome === "verified"
+        ? "verified"
+        : session.outcome === "pending"
+          ? "pending"
+          : session.outcome === "failed"
+            ? "rejected"
+            : "unverified"
+    return {
+      status,
+      tier: session.tier,
+      outcome: session.outcome,
+      provider_ref: session.provider_ref,
+      created_at: session.created_at,
+    }
+  } catch (error) {
+    if (error instanceof ApiRequestError && error.status === 404) {
+      return { status: "unverified" }
+    }
+    throw error
+  }
+}
+
+/** Alias names for compatibility. */
+export const createKycSession = startKycSession
+export const fetchKycSession = getKycSession
+export const fetchKycStatus = getKycStatus
+export type KycSession = LatestKycSession
