@@ -678,11 +678,12 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let server = MockServer::start().await;
-        let expected_txid = hex::encode(Txid::from_bytes([0xaa; 32]).as_bytes());
+        let expected_txid = Txid::from_bytes([0xaa; 32]);
+        let expected_txid_hex = hex::encode(expected_txid.as_bytes());
         Mock::given(method("POST"))
             .and(path("/tx"))
             .and(body_string_contains("01000000"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(expected_txid))
+            .respond_with(ResponseTemplate::new(200).set_body_string(expected_txid_hex))
             .expect(1)
             .mount(&server)
             .await;
@@ -698,9 +699,12 @@ mod tests {
 
         let prepared = sender.send_withdrawal(&request).await.unwrap();
 
-        // Should select 50_000 + 30_000 = 80_000
+        // The sender returns the same transaction id accepted by Esplora,
+        // plus the computed fee that the withdrawal record must retain.
+        assert_eq!(prepared.txid, expected_txid);
+        // Should select 50_000 + 30_000 = 80_000.
         assert_eq!(prepared.inputs.len(), 2);
-        assert!(prepared.fee_sats > 0);
+        assert_eq!(prepared.fee_sats, 452);
         // 80_000 in, 60_000 out, so the change is 20_000 less the fee.
         assert!(prepared.change_sats < 20_000);
     }
