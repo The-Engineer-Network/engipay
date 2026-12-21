@@ -222,7 +222,10 @@ impl ReconcileWorker {
                         });
                         match reqwest::Client::new().post(url).json(&payload).send().await {
                             Ok(response) if response.status().is_success() => {}
-                            Ok(response) => warn!(status = %response.status(), "reconciliation webhook returned an error status"),
+                            Ok(response) => warn!(
+                                status = %response.status(),
+                                "reconciliation webhook returned an error status"
+                            ),
                             Err(error) => warn!(%error, "could not deliver reconciliation webhook"),
                         }
                     }
