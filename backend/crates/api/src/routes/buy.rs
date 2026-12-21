@@ -599,6 +599,13 @@ mod tests {
         assert_eq!(quote["naira_kobo"], "500000");
         assert_eq!(quote["fee_kobo"], "5000");
         assert_eq!(quote["receive"], "3.3000000");
+        assert_eq!(quote["fiat_rate"], "1500.000000");
+        assert_eq!(quote["fiat_rate_numerator"], "1500");
+        assert_eq!(quote["fiat_rate_denominator"], "1");
+        assert_eq!(quote["price_sources"].as_array().unwrap().len(), 2);
+        assert_eq!(quote["rate_observations"].as_array().unwrap().len(), 2);
+        assert!(quote["rate_observations"][0]["fetched_at_unix"].as_i64().is_some());
+        assert!(quote["rate_observations"][1]["fetched_at_unix"].as_i64().is_some());
         assert_eq!(quote["kobo_per_unit"], (150_000i128 * buy::RATE_SCALE).to_string());
         assert!(quote["expires_at"].as_str().is_some_and(|s| !s.is_empty()));
         let quote_id = quote["id"].as_str().unwrap().to_owned();
