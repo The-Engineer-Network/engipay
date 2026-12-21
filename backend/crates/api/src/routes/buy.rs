@@ -1,6 +1,6 @@
 //! Buy quotes and orders for Naira, Cedi and Shilling.
 //!
-//! A quote prices a buy from configured terms and is valid for a short time.
+//! A quote prices a buy from a fresh, aggregated fiat rate and is valid for a short time.
 //! An order is created from a live quote, once. Orders wait in
 //! `awaiting_partner` because no local partner is connected yet: no payment is
 //! taken, no payment instructions are issued and the ledger is not touched.
@@ -215,7 +215,9 @@ async fn create_quote(
         .and_then(|value| value.checked_mul(buy::RATE_SCALE))
         .and_then(|value| value.checked_div(fiat_rate.rate_denominator))
         .filter(|value| *value > 0)
-        .ok_or_else(|| ApiError::Unavailable("Fiat rate cannot be represented safely.".to_string()))?;
+        .ok_or_else(|| {
+            ApiError::Unavailable("Fiat rate cannot be represented safely.".to_string())
+        })?;
 
     let terms = Terms {
         fiat_minor_per_unit,
@@ -225,8 +227,11 @@ async fn create_quote(
         ApiError::BadRequest("This amount is too small to buy any USDC.".to_string())
     })?;
 
-    let rate_observations = serde_json::to_value(&fiat_rate.observations)
-        .map_err(|error| ApiError::Internal(anyhow::anyhow!("could not serialize fiat rate provenance: {error}")))?;
+    let rate_observations = serde_json::to_value(&fiat_rate.observations).map_err(|error| {
+        ApiError::Internal(anyhow::anyhow!(
+            "could not serialize fiat rate provenance: {error}"
+        ))
+    })?;
     let row = sqlx::query(
         r#"INSERT INTO buy_quotes
                (user_id, asset, currency, naira_kobo, fee_kobo, receive_minor,
@@ -267,7 +272,13 @@ async fn create_quote(
         fiat_rate_numerator: fiat_rate.rate_numerator.to_string(),
         fiat_rate_denominator: fiat_rate.rate_denominator.to_string(),
         fiat_rate: buy::format_rate(fiat_rate.rate_numerator, fiat_rate.rate_denominator)
-            .unwrap_or_else(|| format!("{}/{}", fiat_rate.rate_numerator, fiat_rate.rate_denominator)),
+            .unwrap_or_else(|| {
+                format!(
+                    "{}/{}",
+                    fiat_rate.rate_numerator,
+                    fiat_rate.rate_denominator
+                )
+            }),
         price_sources: fiat_rate.source_ids,
         rate_observations: fiat_rate.observations,
         rate_observed_at_unix: fiat_rate.observed_at_unix,
