@@ -23,6 +23,30 @@ Before working on the web app, read [docs/web.md](docs/web.md). It covers the fo
 
 ## Setting up
 
+### Dev container (recommended)
+
+The fastest way to get a working environment is the dev container in `.devcontainer/`. It pins the Rust and Node toolchains, installs `sqlx-cli` and the Playwright browsers, and starts a Postgres service, so you do not have to install any of them yourself.
+
+- **GitHub Codespaces:** on the repository page, click **Code → Codespaces → Create codespace on main**. The container builds, runs the database migrations, and installs dependencies automatically.
+- **Local dev container:** install [Docker](https://docs.docker.com/get-docker/) and the [Dev Containers extension](https://marketplace.visualstudio.com/items?itemName=ms-vscode-remote.remote-containers) for VS Code, then run **Dev Containers: Reopen in Container** from the command palette.
+
+Once the container is ready, the checks in [DEVELOPMENT.md](DEVELOPMENT.md) run inside it:
+
+```bash
+# Web app
+npm run typecheck
+npm test
+npm run build
+
+# Backend (Postgres is already running in the container)
+cd backend
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+The database connection string is provided through the `DATABASE_URL` environment variable. If you need to re-run migrations, use `sqlx migrate run` from `backend/`.
+
 ### Web app
 
 Node.js 20.9 or newer.

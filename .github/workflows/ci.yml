@@ -235,6 +235,35 @@ jobs:
       - name: Dependency audit
         run: cargo deny check
 
+  monitoring:
+    name: Monitoring rules (promtool)
+    runs-on: ubuntu-latest
+    needs: scan-config
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install promtool
+        run: |
+          set -euo pipefail
+          PROM_VERSION=2.53.1
+          curl -fsSL "https://github.com/prometheus/prometheus/releases/download/v${PROM_VERSION}/prometheus-${PROM_VERSION}.linux-amd64.tar.gz" \
+            | tar -xz --strip-components=1 -C /usr/local/bin "prometheus-${PROM_VERSION}.linux-amd64/promtool"
+          promtool --version
+
+      - name: Check Prometheus alert rules
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(ops/monitoring/**/*.rules.yml ops/monitoring/**/*.rules.yaml)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "FAIL: no Prometheus rule files found under ops/monitoring/"
+            exit 1
+          fi
+          promtool check rules "${files[@]}"
+
   database:
     name: Ledger guarantees (Postgres)
     runs-on: ubuntu-latest

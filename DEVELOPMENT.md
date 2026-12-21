@@ -126,6 +126,21 @@ docker compose up -d --wait postgres
 bash ./scripts/test-db-guarantees.sh
 ```
 
+### 4. Seeding a Local Database
+
+To populate a local database with realistic data (users with balances in every
+asset, transfers, payments, money requests, withdrawals in each status, and a
+batch), run the seed script from `backend/`:
+
+```bash
+cd backend
+bash ./scripts/seed-local-db.sh
+```
+
+The script is safe to run more than once: re-running it does not duplicate
+data. It also refuses to run against non-local databases, so it cannot
+accidentally modify a shared or production database.
+
 ---
 
 ## 🔐 Running the chain service with `CHAIN_INTERNAL_TOKEN`
