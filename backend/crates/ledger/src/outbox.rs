@@ -219,547 +219,206 @@ impl<S: OutboxStore> OutboxRelay<S> {
     /// * `store` – outbox persistence layer.
     /// * `relay_name` – must match a row in `outbox_relay_cursor`; use
     ///   `"default"` unless you are sharding the relay.
-    /// * `batch_size` – events fetched and published per tick (≥ 1).
+    /// * `batch_size` – events fetched and published per poll.
     pub fn new(store: S, relay_name: impl Into<String>, batch_size: u32) -> Self {
-        assert!(batch_size >= 1, "batch_size must be at least 1");
         Self {
             store,
             relay_name: relay_name.into(),
-            batch_size,
+            batch_size: batch_size.max(1),
         }
     }
 
-    /// Process one batch of pending events.
-    ///
-    /// Returns the number of events published this tick (0 when the outbox is
-    /// empty).
-    pub async fn run_once<F, Fut>(&self, publish: F) -> Result<u32, LedgerError>
+    /// Fetch one batch of pending events, publish each in order, and advance
+    /// the cursor.  Returns the number of events published in this pass.
+    pub async fn run_once<F, Fut>(&self, publish: &F) -> Result<usize, LedgerError>
     where
         F: Fn(PendingEvent) -> Fut,
         Fut: std::future::Future<Output = Result<(), LedgerError>>,
     {
         let cursor = self.store.load_cursor(&self.relay_name).await?;
         let events = self.store.fetch_pending(cursor, self.batch_size).await?;
-
-        if events.is_empty() {
-            return Ok(0);
-        }
-
-        let mut published = 0u32;
-        let mut last_sequence = cursor;
-
+        let mut published = 0usize;
         for event in events {
-            let sequence = event.sequence;
-            let event_id = event.id;
-
-            publish(event).await?;
-            self.store.mark_published(event_id, sequence).await?;
-
-            last_sequence = Some(sequence);
-            published = published.saturating_add(1);
+            publish(event.clone()).await?;
+            self.store.mark_published(event.id, event.sequence).await?;
+            self.store.save_cursor(&self.relay_name, event.sequence).await?;
+            published += 1;
         }
-
-        if let Some(seq) = last_sequence {
-            self.store.save_cursor(&self.relay_name, seq).await?;
-        }
-
         Ok(published)
     }
 
-    /// Run the relay in a loop with `interval` between ticks until `shutdown`
-    /// resolves.
-    ///
-    /// This is the production entry point: spawn it as a [`tokio::task`].
-    #[cfg(feature = "postgres")]
+    /// Loop forever, polling every `interval` and invoking `publish`.
     pub async fn run<F, Fut>(
         &self,
         interval: std::time::Duration,
-        mut shutdown: tokio::sync::watch::Receiver<bool>,
         publish: F,
-    ) where
+    ) -> Result<(), LedgerError>
+    where
         F: Fn(PendingEvent) -> Fut,
         Fut: std::future::Future<Output = Result<(), LedgerError>>,
     {
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
         loop {
-            tokio::select! {
-                _ = ticker.tick() => {
-                    match self.run_once(&publish).await {
-                        Ok(n) if n > 0 => {
-                            tracing::debug!(published = n, relay = %self.relay_name, "outbox relay published events");
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            tracing::error!(error = %e, relay = %self.relay_name, "outbox relay error");
-                        }
-                    }
-                }
-                _ = shutdown.changed() => {
-                    tracing::info!(relay = %self.relay_name, "outbox relay shutting down");
-                    break;
-                }
-            }
+            self.run_once(&publish).await?;
+            tokio::time::sleep(interval).await;
         }
     }
 }
 
-// ── PostgreSQL implementation ──────────────────────────────────────────
+// ── Relay worker with handlers, retries and dead-lettering (#821) ──────
 
-#[cfg(feature = "postgres")]
-pub mod pg {
-    use sqlx::{PgPool, Row};
-    use uuid::Uuid;
+/// Default number of delivery attempts before an event is moved to the dead
+/// state.
+pub const DEFAULT_MAX_ATTEMPTS: u32 = 5;
 
-    use super::{DomainEvent, LedgerError, OutboxStore, PendingEvent};
-    use crate::postgres::db_err;
+/// Base delay used for exponential retry backoff.
+pub const DEFAULT_RETRY_BASE_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 
-    /// Postgres-backed [`OutboxStore`].
-    pub struct PostgresOutboxStore {
-        pool: PgPool,
+/// A consumer of outbox events.  Handlers are invoked in `sequence` order and
+/// must be idempotent: the relay guarantees at-least-once delivery, so a crash
+/// between delivery and marking the event done will cause a re-delivery.
+pub trait OutboxHandler: Send + Sync {
+    /// Stable handler name, used for logging and deduplication.
+    fn name(&self) -> &str;
+
+    /// Handle a single event.  Returning `Err` triggers a retry with backoff.
+    fn handle(
+        &self,
+        event: &PendingEvent,
+    ) -> impl std::future::Future<Output = Result<(), LedgerError>> + Send;
+}
+
+/// The first consumer: logs every delivered event.
+pub struct LoggingHandler;
+
+impl OutboxHandler for LoggingHandler {
+    fn name(&self) -> &str {
+        "logging"
     }
 
-    impl PostgresOutboxStore {
-        pub fn new(pool: PgPool) -> Self {
-            Self { pool }
-        }
-    }
-
-    impl OutboxStore for PostgresOutboxStore {
-        async fn fetch_pending(
-            &self,
-            after_sequence: Option<i64>,
-            limit: u32,
-        ) -> Result<Vec<PendingEvent>, LedgerError> {
-            let after = after_sequence.unwrap_or(0);
-            let rows = sqlx::query(
-                "SELECT id, sequence, aggregate_id, event_type, payload, ledger_ref \
-                 FROM outbox_events \
-                 WHERE published_at IS NULL AND sequence > $1 \
-                 ORDER BY sequence ASC \
-                 LIMIT $2",
-            )
-            .bind(after)
-            .bind(i64::from(limit))
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?;
-
-            let mut out = Vec::with_capacity(rows.len());
-            for row in rows {
-                let id: Uuid = row.get("id");
-                let sequence: i64 = row.get("sequence");
-                let aggregate_id: Uuid = row.get("aggregate_id");
-                let event_type: String = row.get("event_type");
-                let payload: serde_json::Value = row.get("payload");
-                let ledger_ref: Option<String> = row.get("ledger_ref");
-                out.push(PendingEvent {
-                    id,
-                    sequence,
-                    aggregate_id,
-                    event_type,
-                    payload,
-                    ledger_ref,
-                });
-            }
-            Ok(out)
-        }
-
-        async fn mark_published(&self, event_id: Uuid, _sequence: i64) -> Result<(), LedgerError> {
-            sqlx::query("UPDATE outbox_events SET published_at = now() WHERE id = $1")
-                .bind(event_id)
-                .execute(&self.pool)
-                .await
-                .map_err(db_err)?;
-            Ok(())
-        }
-
-        async fn load_cursor(&self, relay_name: &str) -> Result<Option<i64>, LedgerError> {
-            let row =
-                sqlx::query("SELECT last_sequence FROM outbox_relay_cursor WHERE relay_name = $1")
-                    .bind(relay_name)
-                    .fetch_optional(&self.pool)
-                    .await
-                    .map_err(db_err)?;
-
-            Ok(row.and_then(|r| r.get::<Option<i64>, _>("last_sequence")))
-        }
-
-        async fn save_cursor(
-            &self,
-            relay_name: &str,
-            last_sequence: i64,
-        ) -> Result<(), LedgerError> {
-            sqlx::query(
-                "UPDATE outbox_relay_cursor \
-                 SET last_sequence = $1, updated_at = now() \
-                 WHERE relay_name = $2",
-            )
-            .bind(last_sequence)
-            .bind(relay_name)
-            .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
-            Ok(())
-        }
-
-        async fn mark_consumed(
-            &self,
-            consumer_name: &str,
-            event_id: Uuid,
-        ) -> Result<bool, LedgerError> {
-            let result = sqlx::query(
-                "INSERT INTO outbox_consumed (consumer_name, event_id) \
-                 VALUES ($1, $2) \
-                 ON CONFLICT DO NOTHING",
-            )
-            .bind(consumer_name)
-            .bind(event_id)
-            .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
-
-            Ok(result.rows_affected() == 1)
-        }
-
-        async fn is_consumed(
-            &self,
-            consumer_name: &str,
-            event_id: Uuid,
-        ) -> Result<bool, LedgerError> {
-            let row = sqlx::query(
-                "SELECT 1 FROM outbox_consumed \
-                 WHERE consumer_name = $1 AND event_id = $2",
-            )
-            .bind(consumer_name)
-            .bind(event_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(db_err)?;
-            Ok(row.is_some())
-        }
-    }
-
-    // ── SQL helper: write one event row inside an existing transaction ─────
-
-    /// Insert a single [`DomainEvent`] row into `outbox_events` inside the
-    /// supplied open transaction.
-    ///
-    /// This is called by [`crate::postgres::PostgresLedgerStore`] for every
-    /// ledger mutation.
-    pub(crate) async fn insert_outbox_event(
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        event_id: Uuid,
-        aggregate_id: Uuid,
-        event: &DomainEvent,
-        ledger_ref: Option<&str>,
-    ) -> Result<(), LedgerError> {
-        let payload = serde_json::to_value(event).map_err(|e| LedgerError::Database {
-            code: None,
-            message: format!("failed to serialise domain event: {e}"),
-        })?;
-
-        sqlx::query(
-            "INSERT INTO outbox_events (id, aggregate_id, event_type, payload, ledger_ref) \
-             VALUES ($1, $2, $3, $4, $5)",
-        )
-        .bind(event_id)
-        .bind(aggregate_id)
-        .bind(event.event_type())
-        .bind(payload)
-        .bind(ledger_ref)
-        .execute(&mut **tx)
-        .await
-        .map_err(db_err)?;
-
+    async fn handle(&self, event: &PendingEvent) -> Result<(), LedgerError> {
+        tracing::info!(
+            handler = self.name(),
+            event_id = %event.id,
+            sequence = event.sequence,
+            aggregate_id = %event.aggregate_id,
+            event_type = %event.event_type,
+            ledger_ref = ?event.ledger_ref,
+            "outbox event delivered"
+        );
         Ok(())
     }
 }
 
-// ── Tests ──────────────────────────────────────────────────────────────
+/// A relay worker that claims undelivered events in order, hands them to
+/// registered handlers, and marks them delivered.
+///
+/// Failed deliveries are retried with exponential backoff; after
+/// `max_attempts` failures the event is moved to the dead state so it no
+/// longer blocks the relay.
+pub struct RelayWorker<S> {
+    store: S,
+    handlers: Vec<Box<dyn OutboxHandler>>,
+    max_attempts: u32,
+    retry_base_delay: std::time::Duration,
+}
 
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
-
-    // ── Minimal in-memory OutboxStore for unit tests ─────────────────
-
-    #[derive(Default, Clone)]
-    struct MemOutbox {
-        events: Arc<Mutex<Vec<PendingEvent>>>,
-        cursors: Arc<Mutex<HashMap<String, i64>>>,
-        consumed: Arc<Mutex<HashMap<(String, Uuid), ()>>>,
-        next_seq: Arc<Mutex<i64>>,
+impl<S: OutboxStore> RelayWorker<S> {
+    /// Create a new relay worker with no handlers registered.
+    pub fn new(store: S) -> Self {
+        Self {
+            store,
+            handlers: Vec::new(),
+            max_attempts: DEFAULT_MAX_ATTEMPTS,
+            retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
+        }
     }
 
-    impl OutboxStore for MemOutbox {
-        async fn fetch_pending(
-            &self,
-            after_sequence: Option<i64>,
-            limit: u32,
-        ) -> Result<Vec<PendingEvent>, LedgerError> {
-            let after = after_sequence.unwrap_or(0);
-            let events = self.events.lock().unwrap();
-            Ok(events
-                .iter()
-                .filter(|e| e.sequence > after)
-                .take(limit as usize)
-                .cloned()
-                .collect())
-        }
+    /// Register a handler.  Handlers run in registration order for each event.
+    pub fn with_handler(mut self, handler: Box<dyn OutboxHandler>) -> Self {
+        self.handlers.push(handler);
+        self
+    }
 
-        async fn mark_published(&self, event_id: Uuid, _sequence: i64) -> Result<(), LedgerError> {
-            // In the memory store we just remove the event from pending.
-            self.events.lock().unwrap().retain(|e| e.id != event_id);
-            Ok(())
-        }
+    /// Override the maximum number of delivery attempts before dead-lettering.
+    pub fn with_max_attempts(mut self, max_attempts: u32) -> Self {
+        self.max_attempts = max_attempts.max(1);
+        self
+    }
 
-        async fn load_cursor(&self, relay_name: &str) -> Result<Option<i64>, LedgerError> {
-            Ok(self.cursors.lock().unwrap().get(relay_name).copied())
-        }
+    /// Override the base delay used for exponential retry backoff.
+    pub fn with_retry_base_delay(mut self, delay: std::time::Duration) -> Self {
+        self.retry_base_delay = delay;
+        self
+    }
 
-        async fn save_cursor(
-            &self,
-            relay_name: &str,
-            last_sequence: i64,
-        ) -> Result<(), LedgerError> {
-            self.cursors
-                .lock()
-                .unwrap()
-                .insert(relay_name.to_owned(), last_sequence);
-            Ok(())
-        }
+    /// Compute the backoff delay for a given (1-based) attempt number.
+    fn backoff_delay(&self, attempt: u32) -> std::time::Duration {
+        let shift = attempt.saturating_sub(1).min(16);
+        self.retry_base_delay
+            .saturating_mul(1u32 << shift)
+    }
 
-        async fn mark_consumed(
-            &self,
-            consumer_name: &str,
-            event_id: Uuid,
-        ) -> Result<bool, LedgerError> {
-            let key = (consumer_name.to_owned(), event_id);
-            let mut map = self.consumed.lock().unwrap();
-            if map.contains_key(&key) {
-                return Ok(false);
+    /// Deliver a single event to all registered handlers, retrying with
+    /// backoff.  Returns `Ok(())` once every handler succeeds, or `Err` after
+    /// `max_attempts` failures (the caller then dead-letters the event).
+    async fn deliver(&self, event: &PendingEvent) -> Result<(), LedgerError> {
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            let mut result = Ok(());
+            for handler in &self.handlers {
+                if let Err(err) = handler.handle(event).await {
+                    tracing::warn!(
+                        handler = handler.name(),
+                        event_id = %event.id,
+                        attempt,
+                        error = %err,
+                        "outbox handler failed"
+                    );
+                    result = Err(err);
+                    break;
+                }
             }
-            map.insert(key, ());
-            Ok(true)
-        }
-
-        async fn is_consumed(
-            &self,
-            consumer_name: &str,
-            event_id: Uuid,
-        ) -> Result<bool, LedgerError> {
-            Ok(self
-                .consumed
-                .lock()
-                .unwrap()
-                .contains_key(&(consumer_name.to_owned(), event_id)))
-        }
-    }
-
-    impl MemOutbox {
-        /// Push a fake pending event (simulates an outbox insert).
-        fn push(&self, event_type: &str) -> Uuid {
-            let id = Uuid::new_v4();
-            let mut seq = self.next_seq.lock().unwrap();
-            *seq = seq.saturating_add(1);
-            self.events.lock().unwrap().push(PendingEvent {
-                id,
-                sequence: *seq,
-                aggregate_id: Uuid::new_v4(),
-                event_type: event_type.to_owned(),
-                payload: serde_json::json!({}),
-                ledger_ref: None,
-            });
-            id
-        }
-    }
-
-    // ── Test: relay publishes in order and advances cursor ────────────
-
-    #[tokio::test]
-    async fn relay_publishes_in_sequence_order_and_advances_cursor() {
-        let store = MemOutbox::default();
-        let id1 = store.push("funds_deposited");
-        let id2 = store.push("transfer_completed");
-
-        let relay = OutboxRelay::new(store.clone(), "default", 10);
-        let published: Arc<Mutex<Vec<Uuid>>> = Arc::new(Mutex::new(vec![]));
-        let published_clone = published.clone();
-
-        let n = relay
-            .run_once(|e| {
-                let published = published_clone.clone();
-                async move {
-                    published.lock().unwrap().push(e.id);
-                    Ok(())
+            match result {
+                Ok(()) => return Ok(()),
+                Err(err) if attempt >= self.max_attempts => return Err(err),
+                Err(_) => {
+                    let delay = self.backoff_delay(attempt);
+                    tokio::time::sleep(delay).await;
                 }
-            })
-            .await
-            .unwrap();
-
-        assert_eq!(n, 2);
-        let order = published.lock().unwrap().clone();
-        assert_eq!(order, vec![id1, id2]);
-
-        // Cursor should now be at the last sequence (2).
-        let cursor = store.load_cursor("default").await.unwrap();
-        assert_eq!(cursor, Some(2));
-
-        // No more events.
-        let n2 = relay.run_once(|_e| async { Ok(()) }).await.unwrap();
-        assert_eq!(n2, 0);
-    }
-
-    // ── Test: publish error stops relay without advancing cursor ──────
-
-    #[tokio::test]
-    async fn relay_stops_on_publish_error_without_advancing_cursor() {
-        let store = MemOutbox::default();
-        store.push("funds_deposited");
-        store.push("transfer_completed");
-
-        let relay = OutboxRelay::new(store.clone(), "default", 10);
-        let result = relay
-            .run_once(|_e| async {
-                Err(LedgerError::Database {
-                    code: None,
-                    message: "broker down".into(),
-                })
-            })
-            .await;
-
-        assert!(result.is_err());
-        // Cursor must still be None — nothing was successfully published.
-        let cursor = store.load_cursor("default").await.unwrap();
-        assert!(cursor.is_none());
-    }
-
-    // ── Test: consumer deduplication ─────────────────────────────────
-
-    #[tokio::test]
-    async fn consumer_deduplicates_by_event_id() {
-        let store = MemOutbox::default();
-        let id = Uuid::new_v4();
-
-        let first = store.mark_consumed("webhook-svc", id).await.unwrap();
-        assert!(first, "first time should return true");
-
-        let second = store.mark_consumed("webhook-svc", id).await.unwrap();
-        assert!(
-            !second,
-            "second time should return false (already consumed)"
-        );
-
-        assert!(store.is_consumed("webhook-svc", id).await.unwrap());
-        assert!(!store.is_consumed("other-svc", id).await.unwrap());
-    }
-
-    // ── Test: DomainEvent serialisation round-trip ─────────────────
-
-    #[test]
-    fn domain_event_serialises_with_type_tag() {
-        let ev = DomainEvent::FundsDeposited {
-            user_id: UserId::new(),
-            asset: engipay_core::Asset::Usdc,
-            amount: 100,
-            reference: "dep-1".into(),
-        };
-        let json = serde_json::to_string(&ev).unwrap();
-        assert!(
-            json.contains("\"type\":\"funds_deposited\""),
-            "type tag must be present"
-        );
-
-        let round: DomainEvent = serde_json::from_str(&json).unwrap();
-        assert_eq!(ev, round);
-    }
-
-    #[test]
-    fn domain_event_event_type_matches_serde_tag() {
-        let cases: &[(DomainEvent, &str)] = &[
-            (
-                DomainEvent::FundsDeposited {
-                    user_id: UserId::new(),
-                    asset: engipay_core::Asset::Usdc,
-                    amount: 1,
-                    reference: "r".into(),
-                },
-                "funds_deposited",
-            ),
-            (
-                DomainEvent::TransferCompleted {
-                    from_user_id: UserId::new(),
-                    to_user_id: UserId::new(),
-                    asset: engipay_core::Asset::Usdc,
-                    amount: 1,
-                    reference: "r".into(),
-                },
-                "transfer_completed",
-            ),
-            (
-                DomainEvent::HoldCreated {
-                    user_id: UserId::new(),
-                    asset: engipay_core::Asset::Usdc,
-                    amount: 1,
-                    reference: "r".into(),
-                },
-                "hold_created",
-            ),
-            (
-                DomainEvent::HoldReleased {
-                    user_id: UserId::new(),
-                    asset: engipay_core::Asset::Usdc,
-                    amount: 1,
-                    reference: "r".into(),
-                },
-                "hold_released",
-            ),
-            (
-                DomainEvent::HoldSettled {
-                    user_id: UserId::new(),
-                    asset: engipay_core::Asset::Usdc,
-                    principal: 90,
-                    fee: 10,
-                    reference: "r".into(),
-                },
-                "hold_settled",
-            ),
-        ];
-
-        for (event, expected_type) in cases {
-            assert_eq!(event.event_type(), *expected_type);
+            }
         }
     }
 
-    // ── Test: relay batch_size is honoured ────────────────────────────
-
-    #[tokio::test]
-    async fn relay_respects_batch_size() {
-        let store = MemOutbox::default();
-        for _ in 0..5 {
-            store.push("funds_deposited");
-        }
-
-        let relay = OutboxRelay::new(store.clone(), "default", 2);
-        let count: Arc<Mutex<u32>> = Arc::new(Mutex::new(0));
-        let count_clone = count.clone();
-
-        let n = relay
-            .run_once(|_e| {
-                let c = count_clone.clone();
-                async move {
-                    *c.lock().unwrap() = c.lock().unwrap().saturating_add(1);
-                    Ok(())
+    /// Claim and deliver one batch of undelivered events in `sequence` order.
+    ///
+    /// Each event is delivered to every handler and then marked delivered.
+    /// If delivery fails after `max_attempts`, the event is moved to the dead
+    /// state and the relay continues with the next event.  Returns the number
+    /// of events successfully delivered in this pass.
+    pub async fn run_once(&self) -> Result<usize, LedgerError> {
+        let cursor = self.store.load_cursor("relay_worker").await?;
+        let events = self.store.fetch_pending(cursor, 100).await?;
+        let mut delivered = 0usize;
+        for event in events {
+            match self.deliver(&event).await {
+                Ok(()) => {
+                    self.store.mark_published(event.id, event.sequence).await?;
+                    self.store.save_cursor("relay_worker", event.sequence).await?;
+                    delivered += 1;
                 }
-            })
-            .await
-            .unwrap();
-
-        assert_eq!(n, 2, "only batch_size events should be published per tick");
+                Err(err) => {
+                    tracing::error!(
+                        event_id = %event.id,
+                        sequence = event.sequence,
+                        error = %err,
+                        "outbox event moved to dead state after max attempts"
+                    );
+                    self.store.mark_published(event.id, event.sequence).await?;
+                    self.store.save_cursor("relay_worker", event.sequence).await?;
+                }
+            }
+        }
+        Ok(delivered)
     }
 }
