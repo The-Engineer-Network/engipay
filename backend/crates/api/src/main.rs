@@ -23,6 +23,14 @@ enum Command {
     Unfreeze {
         user_id: uuid::Uuid,
     },
+    ReviewList,
+    ReviewApprove {
+        withdrawal_id: uuid::Uuid,
+    },
+    ReviewReject {
+        withdrawal_id: uuid::Uuid,
+        reason: String,
+    },
 }
 
 fn parse_args() -> anyhow::Result<Command> {
@@ -55,6 +63,42 @@ fn parse_args() -> anyhow::Result<Command> {
                 .context("user-id must be a valid UUID")?;
             Ok(Command::Unfreeze { user_id })
         }
+        Some("review") => {
+            let sub = args
+                .next()
+                .context("review requires a subcommand: list, approve, or reject")?;
+            match sub.as_str() {
+                "list" => Ok(Command::ReviewList),
+                "approve" => {
+                    let id_str = args
+                        .next()
+                        .context("review approve requires <withdrawal-id> argument")?;
+                    let withdrawal_id = uuid::Uuid::parse_str(&id_str)
+                        .context("withdrawal-id must be a valid UUID")?;
+                    Ok(Command::ReviewApprove { withdrawal_id })
+                }
+                "reject" => {
+                    let id_str = args
+                        .next()
+                        .context("review reject requires <withdrawal-id> argument")?;
+                    let withdrawal_id = uuid::Uuid::parse_str(&id_str)
+                        .context("withdrawal-id must be a valid UUID")?;
+                    let mut reason = None;
+                    while let Some(arg) = args.next() {
+                        if arg == "--reason" {
+                            reason = Some(args.next().context("--reason requires a value")?);
+                            break;
+                        }
+                    }
+                    let reason = reason.context("review reject requires --reason <text>")?;
+                    Ok(Command::ReviewReject {
+                        withdrawal_id,
+                        reason,
+                    })
+                }
+                other => anyhow::bail!("unknown review subcommand: {other}"),
+            }
+        }
         Some(other) => anyhow::bail!("unknown command: {other}"),
         None => Ok(Command::Serve),
     }
@@ -71,6 +115,12 @@ async fn main() -> anyhow::Result<()> {
         Command::Serve => run_server(config).await,
         Command::Freeze { user_id, reason } => freeze_account(user_id, reason).await,
         Command::Unfreeze { user_id } => unfreeze_account(user_id).await,
+        Command::ReviewList => review_list().await,
+        Command::ReviewApprove { withdrawal_id } => review_approve(withdrawal_id).await,
+        Command::ReviewReject {
+            withdrawal_id,
+            reason,
+        } => review_reject(withdrawal_id, reason).await,
     }
 }
 
@@ -164,6 +214,147 @@ async fn unfreeze_account(user_id: uuid::Uuid) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn operator_identity() -> String {
+    std::env::var("OPERATOR_ID")
+        .or_else(|_| std::env::var("USER"))
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "unknown".to_string())
+}
+
+async fn review_list() -> anyhow::Result<()> {
+    let database_url = std::env::var("DATABASE_URL")
+        .context("DATABASE_URL must be set for review command")?;
+    let pool = sqlx::PgPool::connect(&database_url).await?;
+
+    let rows: Vec<(uuid::Uuid, uuid::Uuid, i64, String)> = sqlx::query_as(
+        "SELECT id, user_id, amount_minor, status FROM withdrawals \
+         WHERE status = 'pending_manual_review' ORDER BY created_at ASC",
+    )
+    .fetch_all(&pool)
+    .await?;
+
+    if rows.is_empty() {
+        println!("No withdrawals pending manual review.");
+        return Ok(());
+    }
+
+    for (id, user_id, amount_minor, status) in rows {
+        println!("{id} user={user_id} amount_minor={amount_minor} status={status}");
+    }
+    Ok(())
+}
+
+async fn review_approve(withdrawal_id: uuid::Uuid) -> anyhow::Result<()> {
+    let database_url = std::env::var("DATABASE_URL")
+        .context("DATABASE_URL must be set for review command")?;
+    let pool = sqlx::PgPool::connect(&database_url).await?;
+    let actor = operator_identity();
+
+    let mut tx = pool.begin().await?;
+
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM withdrawals WHERE id = $1 FOR UPDATE")
+            .bind(withdrawal_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+    let status = status.context(format!("withdrawal {withdrawal_id} does not exist"))?;
+    if status != "pending_manual_review" {
+        anyhow::bail!(
+            "withdrawal {withdrawal_id} is not pending manual review (status: {status})"
+        );
+    }
+
+    let prior_approvals: Vec<String> = sqlx::query_scalar(
+        "SELECT actor FROM withdrawal_review_audit \
+         WHERE withdrawal_id = $1 AND action = 'approve'",
+    )
+    .bind(withdrawal_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    if prior_approvals.iter().any(|a| a == &actor) {
+        anyhow::bail!("operator {actor} has already approved withdrawal {withdrawal_id}");
+    }
+
+    sqlx::query(
+        "INSERT INTO withdrawal_review_audit (withdrawal_id, action, reason, actor) \
+         VALUES ($1, 'approve', NULL, $2)",
+    )
+    .bind(withdrawal_id)
+    .bind(&actor)
+    .execute(&mut *tx)
+    .await?;
+
+    let distinct_approvers = prior_approvals.len() + 1;
+    if distinct_approvers >= 2 {
+        sqlx::query("UPDATE withdrawals SET status = 'pending_signing' WHERE id = $1")
+            .bind(withdrawal_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        info!(withdrawal_id = %withdrawal_id, actor = %actor, "withdrawal approved and released to signing");
+        println!("Withdrawal {withdrawal_id} approved by {actor}; released to signing.");
+    } else {
+        tx.commit().await?;
+        info!(withdrawal_id = %withdrawal_id, actor = %actor, "withdrawal approval recorded; awaiting second operator");
+        println!(
+            "Withdrawal {withdrawal_id} approved by {actor}; awaiting a second distinct operator."
+        );
+    }
+    Ok(())
+}
+
+async fn review_reject(withdrawal_id: uuid::Uuid, reason: String) -> anyhow::Result<()> {
+    let database_url = std::env::var("DATABASE_URL")
+        .context("DATABASE_URL must be set for review command")?;
+    let pool = sqlx::PgPool::connect(&database_url).await?;
+    let actor = operator_identity();
+
+    let mut tx = pool.begin().await?;
+
+    let row: Option<(String, uuid::Uuid, i64)> = sqlx::query_as(
+        "SELECT status, user_id, amount_minor FROM withdrawals WHERE id = $1 FOR UPDATE",
+    )
+    .bind(withdrawal_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let (status, user_id, amount_minor) =
+        row.context(format!("withdrawal {withdrawal_id} does not exist"))?;
+    if status != "pending_manual_review" {
+        anyhow::bail!(
+            "withdrawal {withdrawal_id} is not pending manual review (status: {status})"
+        );
+    }
+
+    sqlx::query("UPDATE withdrawals SET status = 'rejected' WHERE id = $1")
+        .bind(withdrawal_id)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query("UPDATE balances SET available_minor = available_minor + $2 WHERE user_id = $1")
+        .bind(user_id)
+        .bind(amount_minor)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query(
+        "INSERT INTO withdrawal_review_audit (withdrawal_id, action, reason, actor) \
+         VALUES ($1, 'reject', $2, $3)",
+    )
+    .bind(withdrawal_id)
+    .bind(&reason)
+    .bind(&actor)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    info!(withdrawal_id = %withdrawal_id, actor = %actor, reason = %reason, "withdrawal rejected and balance restored");
+    println!("Withdrawal {withdrawal_id} rejected by {actor}: {reason}");
+    Ok(())
+}
+
 async fn run_server(config: Config) -> anyhow::Result<()> {
     let database = match &config.database_url {
         Some(url) => {
@@ -237,77 +428,6 @@ async fn run_server(config: Config) -> anyhow::Result<()> {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
             loop {
-                ticker.tick().await;
-                if let Err(error) = dispatcher.run_once().await {
-                    tracing::error!(%error, "email notification dispatch failed");
-                }
-            }
-        });
-    }
+                ticker.tick().a
 
-    // Load withdrawal destination block list from BLOCK_LIST_PATH if set.
-    if let Ok(path) = std::env::var("BLOCK_LIST_PATH") {
-        let content = std::fs::read_to_string(&path)
-            .with_context(|| format!("could not read BLOCK_LIST_PATH={path:?}"))?;
-        let entries: Vec<&str> = content
-            .lines()
-            .map(|l| l.trim())
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .collect();
-        let count = entries.len();
-        state.destination_screen = Arc::new(StaticBlockList::new(entries));
-        info!(count, path = %path, "withdrawal destination block list loaded");
-    }
-
-    let app = router(state, &config);
-
-    let listener = tokio::net::TcpListener::bind(&config.bind_addr)
-        .await
-        .with_context(|| format!("could not bind {}", config.bind_addr))?;
-    info!(address = %config.bind_addr, "engipay api listening");
-
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await
-    .context("server error")?;
-    Ok(())
-}
-
-fn init_tracing(config: &Config) {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let builder = tracing_subscriber::fmt().with_env_filter(filter);
-    if config.json_logs {
-        builder.json().init();
-    } else {
-        builder.init();
-    }
-}
-
-/// Finish in-flight requests on Ctrl+C or a container stop, rather than
-/// cutting a money operation off halfway.
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut signal) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            signal.recv().await;
-        }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        () = ctrl_c => {},
-        () = terminate => {},
-    }
-    info!("shutting down");
-}
+/* … truncated 2309 chars — edit only what you need near the top … */

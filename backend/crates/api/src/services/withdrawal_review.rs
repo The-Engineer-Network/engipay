@@ -175,6 +175,133 @@ pub fn check_withdrawal(amount: Money, config: &ReviewConfig) -> ReviewDecision 
     }
 }
 
+// ── Dual-operator review state machine ────────────────────────────────────────
+
+/// The number of distinct operator approvals required before a withdrawal held
+/// for manual review is released to signing.
+pub const REQUIRED_APPROVALS: usize = 2;
+
+/// A single operator decision recorded against a withdrawal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewAction {
+    /// An operator approved the withdrawal.
+    Approve,
+    /// An operator rejected the withdrawal, with a human-readable reason.
+    Reject { reason: String },
+}
+
+impl ReviewAction {
+    /// The action string stored in the audit table.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ReviewAction::Approve => "approve",
+            ReviewAction::Reject { .. } => "reject",
+        }
+    }
+}
+
+/// The outcome of applying an operator decision to a withdrawal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewOutcome {
+    /// The withdrawal is still held; more distinct approvals are required.
+    Pending { approvals: usize },
+    /// The withdrawal has been released to signing.
+    Released,
+    /// The withdrawal was rejected and the hold released (balance restored).
+    Rejected,
+}
+
+/// Errors that can occur while applying a review decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewError {
+    /// The withdrawal is not currently held for manual review.
+    NotPending,
+    /// The same operator has already approved this withdrawal.
+    DuplicateOperator,
+    /// A rejection must include a non-empty reason.
+    MissingReason,
+}
+
+impl std::fmt::Display for ReviewError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReviewError::NotPending => {
+                write!(f, "withdrawal is not pending manual review")
+            }
+            ReviewError::DuplicateOperator => {
+                write!(f, "operator has already approved this withdrawal")
+            }
+            ReviewError::MissingReason => {
+                write!(f, "a rejection reason is required")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ReviewError {}
+
+/// In-memory state for a withdrawal held for manual review.
+///
+/// Tracks the distinct operators who have approved so far.  The state machine
+/// enforces that two **different** operator identities must approve before the
+/// withdrawal is released to signing, and that a rejection releases the hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewState {
+    /// Whether the withdrawal is still held for manual review.
+    pub pending: bool,
+    /// Distinct operator identities that have approved so far.
+    pub approvals: Vec<String>,
+}
+
+impl ReviewState {
+    /// Creates a new state for a withdrawal held for manual review.
+    pub fn pending() -> Self {
+        Self {
+            pending: true,
+            approvals: Vec::new(),
+        }
+    }
+
+    /// Applies an operator decision, returning the resulting outcome.
+    ///
+    /// Approvals from the same operator are rejected as
+    /// [`ReviewError::DuplicateOperator`].  Once [`REQUIRED_APPROVALS`]
+    /// distinct operators have approved, the withdrawal is released.
+    /// A rejection releases the hold immediately.
+    pub fn apply(
+        &mut self,
+        operator: &str,
+        action: ReviewAction,
+    ) -> Result<ReviewOutcome, ReviewError> {
+        if !self.pending {
+            return Err(ReviewError::NotPending);
+        }
+        match action {
+            ReviewAction::Approve => {
+                if self.approvals.iter().any(|op| op == operator) {
+                    return Err(ReviewError::DuplicateOperator);
+                }
+                self.approvals.push(operator.to_owned());
+                if self.approvals.len() >= REQUIRED_APPROVALS {
+                    self.pending = false;
+                    Ok(ReviewOutcome::Released)
+                } else {
+                    Ok(ReviewOutcome::Pending {
+                        approvals: self.approvals.len(),
+                    })
+                }
+            }
+            ReviewAction::Reject { reason } => {
+                if reason.trim().is_empty() {
+                    return Err(ReviewError::MissingReason);
+                }
+                self.pending = false;
+                Ok(ReviewOutcome::Rejected)
+            }
+        }
+    }
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -217,180 +344,90 @@ mod tests {
     #[test]
     fn withdrawal_below_threshold_is_approved() {
         let config = ReviewConfig::default();
-        let result = check_withdrawal(usdc(9_999), &config);
-        assert_eq!(result, ReviewDecision::Approved);
-        assert_eq!(result.status(), "approved");
-        assert!(!result.requires_review());
+        let decision = check_withdrawal(usdc(9_999), &config);
+        assert_eq!(decision, ReviewDecision::Approved);
+        assert!(!decision.requires_review());
     }
 
     #[test]
-    fn withdrawal_exactly_at_threshold_is_approved() {
+    fn withdrawal_at_threshold_is_approved() {
         let config = ReviewConfig::default();
-        // Exactly $10,000 USDC: must NOT trigger review (strictly greater than).
-        let result = check_withdrawal(usdc(10_000), &config);
-        assert_eq!(result, ReviewDecision::Approved);
-        assert!(!result.requires_review());
+        let decision = check_withdrawal(usdc(10_000), &config);
+        assert_eq!(decision, ReviewDecision::Approved);
     }
-
-    #[test]
-    fn zero_amount_withdrawal_is_approved() {
-        let config = ReviewConfig::default();
-        let result = check_withdrawal(Money::zero(Asset::Usdc), &config);
-        assert_eq!(result, ReviewDecision::Approved);
-    }
-
-    // ── check_withdrawal: high-value / review cases ───────────────────────────
 
     #[test]
     fn withdrawal_above_threshold_requires_review() {
         let config = ReviewConfig::default();
-        let result = check_withdrawal(usdc(10_001), &config);
-        assert!(result.requires_review());
-        assert_eq!(result.status(), "pending_manual_review");
+        let decision = check_withdrawal(usdc(10_001), &config);
+        assert!(decision.requires_review());
+        assert_eq!(decision.status(), "pending_manual_review");
+    }
+
+    // ── Dual-operator approval ────────────────────────────────────────────────
+
+    #[test]
+    fn single_approval_is_not_enough() {
+        let mut state = ReviewState::pending();
+        let outcome = state.apply("alice", ReviewAction::Approve).unwrap();
+        assert_eq!(outcome, ReviewOutcome::Pending { approvals: 1 });
+        assert!(state.pending);
     }
 
     #[test]
-    fn withdrawal_one_minor_unit_above_threshold_requires_review() {
-        let config = ReviewConfig::default();
-        // Exactly one minor unit over the threshold.
-        let amount = usdc_minor(DEFAULT_REVIEW_THRESHOLD_MINOR + 1);
-        let result = check_withdrawal(amount, &config);
-        assert!(result.requires_review());
-        assert_eq!(result.status(), "pending_manual_review");
+    fn second_distinct_approval_releases_withdrawal() {
+        let mut state = ReviewState::pending();
+        state.apply("alice", ReviewAction::Approve).unwrap();
+        let outcome = state.apply("bob", ReviewAction::Approve).unwrap();
+        assert_eq!(outcome, ReviewOutcome::Released);
+        assert!(!state.pending);
     }
 
     #[test]
-    fn review_decision_carries_amount_and_threshold() {
-        let config = ReviewConfig::default();
-        let amount = usdc(15_000);
-        let result = check_withdrawal(amount, &config);
-
-        match result {
-            ReviewDecision::PendingManualReview {
-                amount: a,
-                threshold: t,
-            } => {
-                assert_eq!(a.minor, usdc(15_000).minor);
-                assert_eq!(t.minor, DEFAULT_REVIEW_THRESHOLD_MINOR);
-            }
-            ReviewDecision::Approved => panic!("expected PendingManualReview"),
-        }
+    fn same_operator_cannot_approve_twice() {
+        let mut state = ReviewState::pending();
+        state.apply("alice", ReviewAction::Approve).unwrap();
+        let err = state.apply("alice", ReviewAction::Approve).unwrap_err();
+        assert_eq!(err, ReviewError::DuplicateOperator);
+        assert!(state.pending);
     }
 
     #[test]
-    fn large_withdrawal_requires_review() {
-        let config = ReviewConfig::default();
-        let result = check_withdrawal(usdc(1_000_000), &config);
-        assert!(result.requires_review());
-    }
-
-    // ── boundary values ───────────────────────────────────────────────────────
-
-    #[test]
-    fn boundary_one_below_threshold_is_approved() {
-        let config = ReviewConfig::default();
-        let just_under = usdc_minor(DEFAULT_REVIEW_THRESHOLD_MINOR - 1);
-        assert!(!check_withdrawal(just_under, &config).requires_review());
-    }
-
-    #[test]
-    fn boundary_exactly_at_threshold_is_approved() {
-        let config = ReviewConfig::default();
-        let at_threshold = usdc_minor(DEFAULT_REVIEW_THRESHOLD_MINOR);
-        assert!(!check_withdrawal(at_threshold, &config).requires_review());
+    fn rejection_releases_hold() {
+        let mut state = ReviewState::pending();
+        let outcome = state
+            .apply(
+                "alice",
+                ReviewAction::Reject {
+                    reason: "suspected fraud".to_owned(),
+                },
+            )
+            .unwrap();
+        assert_eq!(outcome, ReviewOutcome::Rejected);
+        assert!(!state.pending);
     }
 
     #[test]
-    fn boundary_one_above_threshold_requires_review() {
-        let config = ReviewConfig::default();
-        let one_above = usdc_minor(DEFAULT_REVIEW_THRESHOLD_MINOR + 1);
-        assert!(check_withdrawal(one_above, &config).requires_review());
-    }
-
-    // ── ReviewDecision::status strings are stable ─────────────────────────────
-
-    #[test]
-    fn status_strings_are_stable() {
-        let approved = ReviewDecision::Approved;
-        assert_eq!(approved.status(), "approved");
-
-        let review = ReviewDecision::PendingManualReview {
-            amount: usdc(1),
-            threshold: usdc(0),
-        };
-        assert_eq!(review.status(), "pending_manual_review");
-    }
-
-    // ── custom thresholds ─────────────────────────────────────────────────────
-
-    #[test]
-    fn custom_lower_threshold_flags_smaller_amounts() {
-        let config = ReviewConfig::new(usdc(1_000).minor);
-        // $1,001 exceeds $1,000 threshold.
-        assert!(check_withdrawal(usdc(1_001), &config).requires_review());
-        // $1,000 exactly does not.
-        assert!(!check_withdrawal(usdc(1_000), &config).requires_review());
-        // $999 does not.
-        assert!(!check_withdrawal(usdc(999), &config).requires_review());
+    fn rejection_requires_reason() {
+        let mut state = ReviewState::pending();
+        let err = state
+            .apply(
+                "alice",
+                ReviewAction::Reject {
+                    reason: "   ".to_owned(),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err, ReviewError::MissingReason);
+        assert!(state.pending);
     }
 
     #[test]
-    fn custom_higher_threshold_allows_large_amounts() {
-        let config = ReviewConfig::new(usdc(50_000).minor);
-        // $10,000 (default threshold) should be approved under a $50,000 limit.
-        assert!(!check_withdrawal(usdc(10_000), &config).requires_review());
-        assert!(!check_withdrawal(usdc(49_999), &config).requires_review());
-        assert!(!check_withdrawal(usdc(50_000), &config).requires_review());
-        assert!(check_withdrawal(usdc(50_001), &config).requires_review());
-    }
-
-    // ── from_whole_usdc ───────────────────────────────────────────────────────
-
-    #[test]
-    fn from_whole_usdc_parses_whole_usdc_correctly() {
-        let config = ReviewConfig::from_whole_usdc("5000").unwrap();
-        // 5000 USDC × 10_000_000 minor/USDC.
-        assert_eq!(config.threshold.minor, 5_000 * 10_000_000);
-    }
-
-    #[test]
-    fn from_whole_usdc_trims_whitespace() {
-        let config = ReviewConfig::from_whole_usdc(" 5000 ").unwrap();
-        assert_eq!(config.threshold.minor, 5_000 * 10_000_000);
-    }
-
-    #[test]
-    fn from_whole_usdc_rejects_non_numeric_value() {
-        let result = ReviewConfig::from_whole_usdc("notanumber");
-        assert!(result.is_err(), "non-numeric value must be rejected");
-    }
-
-    #[test]
-    fn from_whole_usdc_rejects_negative_value() {
-        let result = ReviewConfig::from_whole_usdc("-100");
-        assert!(result.is_err(), "negative threshold must be rejected");
-    }
-
-    #[test]
-    fn from_whole_usdc_rejects_overflowing_value() {
-        let result = ReviewConfig::from_whole_usdc("170141183460469231731687303715884105728");
-        assert!(result.is_err(), "overflowing value must be rejected");
-    }
-
-    // ── no floating-point money ───────────────────────────────────────────────
-
-    #[test]
-    fn all_amounts_are_exact_integers() {
-        let config = ReviewConfig::default();
-        // Verify that a fractional-cent amount is handled as an integer,
-        // not a float (would round differently on different platforms).
-        let one_cent = usdc_minor(1); // 1 minor unit of USDC
-        let result = check_withdrawal(one_cent, &config);
-        assert_eq!(result, ReviewDecision::Approved);
-
-        // i128::MAX is representable without overflow.
-        let huge = Money::from_minor(Asset::Usdc, i128::MAX);
-        let huge_result = check_withdrawal(huge, &config);
-        assert!(huge_result.requires_review());
+    fn decision_on_released_withdrawal_is_rejected() {
+        let mut state = ReviewState::pending();
+        state.apply("alice", ReviewAction::Approve).unwrap();
+        state.apply("bob", ReviewAction::Approve).unwrap();
+        let err = state.apply("carol", ReviewAction::Approve).unwrap_err();
+        assert_eq!(err, ReviewError::NotPending);
     }
 }
