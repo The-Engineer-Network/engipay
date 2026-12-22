@@ -11,6 +11,55 @@ use std::sync::{LazyLock, Mutex};
 static HOT_WALLET_BALANCES: LazyLock<Mutex<BTreeMap<(String, String), i128>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
+// ── Reconciliation metrics ───────────────────────────────────────────────────
+
+/// The latest reconciliation run recorded for one (chain, asset) pair.
+///
+/// Amounts are the asset's smallest units. `discrepancy` is
+/// `custody_balance - ledger_liability`, so negative means shortfall.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReconciliationSample {
+    pub ledger_liability: i128,
+    pub custody_balance: i128,
+    pub discrepancy: i128,
+    /// Unix seconds of the run that produced this sample.
+    pub ran_at_unix: u64,
+}
+
+static RECONCILIATION_RUNS: LazyLock<Mutex<BTreeMap<(String, String), ReconciliationSample>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// Records the latest reconciliation run for one chain and asset.
+///
+/// Later calls for the same pair replace the earlier sample, so the metrics
+/// endpoint always exposes exactly one latest run per chain and asset.
+pub fn set_reconciliation_run(
+    chain: &str,
+    asset: &str,
+    ledger_liability: i128,
+    custody_balance: i128,
+    discrepancy: i128,
+) {
+    let ran_at_unix = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+    let sample = ReconciliationSample {
+        ledger_liability,
+        custody_balance,
+        discrepancy,
+        ran_at_unix,
+    };
+    if let Ok(mut runs) = RECONCILIATION_RUNS.lock() {
+        runs.insert((chain.to_owned(), asset.to_owned()), sample);
+    }
+}
+
+/// Reads back the latest reconciliation sample for one chain and asset.
+pub fn reconciliation_sample(chain: &str, asset: &str) -> Option<ReconciliationSample> {
+    RECONCILIATION_RUNS
+        .lock()
+        .ok()
+        .and_then(|runs| runs.get(&(chain.to_owned(), asset.to_owned())).copied())
+}
+
 /// Updates the latest on-chain hot-wallet balance in the asset's smallest unit.
 pub fn set_hot_wallet_balance(chain: &str, asset: &str, balance: i128) {
     if let Ok(mut balances) = HOT_WALLET_BALANCES.lock() {
@@ -137,6 +186,41 @@ pub fn render() -> String {
         }
     }
 
+    if let Ok(runs) = RECONCILIATION_RUNS.lock() {
+        out.push_str("# HELP chain_reconciliation_last_run_timestamp_seconds Unix time of the latest reconciliation run.\n");
+        out.push_str("# TYPE chain_reconciliation_last_run_timestamp_seconds gauge\n");
+        for ((chain, asset), sample) in runs.iter() {
+            out.push_str(&format!(
+                "chain_reconciliation_last_run_timestamp_seconds{{chain=\"{chain}\",asset=\"{asset}\"}} {}\n",
+                sample.ran_at_unix
+            ));
+        }
+        out.push_str("# HELP chain_reconciliation_ledger_liability_minor Ledger liability in the asset's smallest unit at the latest reconciliation run.\n");
+        out.push_str("# TYPE chain_reconciliation_ledger_liability_minor gauge\n");
+        for ((chain, asset), sample) in runs.iter() {
+            out.push_str(&format!(
+                "chain_reconciliation_ledger_liability_minor{{chain=\"{chain}\",asset=\"{asset}\"}} {}\n",
+                sample.ledger_liability
+            ));
+        }
+        out.push_str("# HELP chain_reconciliation_custody_balance_minor On-chain custody balance in the asset's smallest unit at the latest reconciliation run.\n");
+        out.push_str("# TYPE chain_reconciliation_custody_balance_minor gauge\n");
+        for ((chain, asset), sample) in runs.iter() {
+            out.push_str(&format!(
+                "chain_reconciliation_custody_balance_minor{{chain=\"{chain}\",asset=\"{asset}\"}} {}\n",
+                sample.custody_balance
+            ));
+        }
+        out.push_str("# HELP chain_reconciliation_discrepancy_minor Custody balance minus ledger liability at the latest reconciliation run. The value is asset-level across the asset's networks; negative means shortfall.\n");
+        out.push_str("# TYPE chain_reconciliation_discrepancy_minor gauge\n");
+        for ((chain, asset), sample) in runs.iter() {
+            out.push_str(&format!(
+                "chain_reconciliation_discrepancy_minor{{chain=\"{chain}\",asset=\"{asset}\"}} {}\n",
+                sample.discrepancy
+            ));
+        }
+    }
+
     out
 }
 
@@ -173,6 +257,54 @@ mod tests {
         assert!(output.contains("chain_dlq_size"));
         assert!(output.contains("chain_last_processed_ledger"));
         assert!(output.contains("chain_withdrawals_total"));
+    }
+
+    #[test]
+    fn latest_reconciliation_run_is_exposed_per_chain_and_asset() {
+        set_reconciliation_run("stellar", "XLM", 1_000, 900, -100);
+        set_reconciliation_run("bitcoin", "BTC", 50, 50, 0);
+
+        let sample = reconciliation_sample("stellar", "XLM")
+            .expect("the latest XLM run must be readable back");
+        assert_eq!(sample.discrepancy, -100);
+        assert_eq!(sample.custody_balance, 900);
+        assert_eq!(sample.ledger_liability, 1_000);
+        assert!(sample.ran_at_unix > 0);
+
+        let output = render();
+        assert!(output.contains(
+            "chain_reconciliation_discrepancy_minor{chain=\"stellar\",asset=\"XLM\"} -100"
+        ));
+        assert!(
+            output.contains(
+                "chain_reconciliation_discrepancy_minor{chain=\"bitcoin\",asset=\"BTC\"} 0"
+            )
+        );
+        assert!(output.contains(
+            "chain_reconciliation_ledger_liability_minor{chain=\"stellar\",asset=\"XLM\"} 1000"
+        ));
+        assert!(output.contains(
+            "chain_reconciliation_custody_balance_minor{chain=\"stellar\",asset=\"XLM\"} 900"
+        ));
+        assert!(output.contains(
+            "chain_reconciliation_last_run_timestamp_seconds{chain=\"bitcoin\",asset=\"BTC\"}"
+        ));
+    }
+
+    #[test]
+    fn a_newer_reconciliation_run_replaces_the_older_one() {
+        set_reconciliation_run("base", "USDC", 2_000, 2_000, 0);
+        set_reconciliation_run("base", "USDC", 2_000, 1_800, -200);
+
+        let output = render();
+        assert!(output.contains(
+            "chain_reconciliation_discrepancy_minor{chain=\"base\",asset=\"USDC\"} -200"
+        ));
+        // Only one sample per pair is exposed, never both.
+        let occurrences = output
+            .matches("chain_reconciliation_discrepancy_minor{chain=\"base\",asset=\"USDC\"}")
+            .count();
+        assert_eq!(occurrences, 1);
     }
 
     #[test]
