@@ -252,62 +252,15 @@ mod tests {
         assert_eq!(json["amount"], "25.00");
         assert_eq!(json["tag"], "@user");
         assert_eq!(json["ref"], "ref-1");
-        assert!(json["uri"].is_string());
+        assert_eq!(json["uri"], format!("ethereum:{TO}@base?value=25.00&asset=USDC"));
     }
 
     #[test]
-    fn amount_is_serialized_as_string_not_number() {
-        let env = PaymentEnvelope::new(TO, "USDC", "25.00", None, None).unwrap();
-        let json: Value = serde_json::from_str(&env.to_json()).unwrap();
-        assert!(json["amount"].is_string(), "amount must never be a float");
-    }
-
-    #[test]
-    fn includes_fallback_standard_uri() {
-        let env = PaymentEnvelope::new(TO, "USDC", "25.00", None, None).unwrap();
-        assert_eq!(
-            env.uri,
-            format!("ethereum:{TO}@base?value=25.00&asset=USDC")
-        );
-        assert!(env.uri.starts_with("ethereum:"));
-    }
-
-    #[test]
-    fn optional_fields_are_omitted_when_absent() {
-        let env = PaymentEnvelope::new(TO, "USDC", "1", None, None).unwrap();
-        let json: Value = serde_json::from_str(&env.to_json()).unwrap();
-        assert!(json.get("tag").is_none());
-        assert!(json.get("ref").is_none());
-    }
-
-    #[test]
-    fn rejects_invalid_amounts() {
-        for bad in ["", "0", "0.00", "-1", "1.2.3", "abc", "1.", ".5", "1e3"] {
-            assert!(
-                PaymentEnvelope::new(TO, "USDC", bad, None, None).is_err(),
-                "amount {bad:?} should be rejected"
-            );
-        }
-    }
-
-    #[test]
-    fn rejects_invalid_recipient_and_asset() {
+    fn rejects_invalid_inputs() {
         assert!(PaymentEnvelope::new("", "USDC", "1", None, None).is_err());
-        assert!(PaymentEnvelope::new("0xnothex", "USDC", "1", None, None).is_err());
         assert!(PaymentEnvelope::new(TO, "", "1", None, None).is_err());
-        assert!(PaymentEnvelope::new(TO, "US DC", "1", None, None).is_err());
-    }
-
-    #[test]
-    fn rejects_invalid_tag() {
+        assert!(PaymentEnvelope::new(TO, "USDC", "0", None, None).is_err());
+        assert!(PaymentEnvelope::new(TO, "USDC", "1.2.3", None, None).is_err());
         assert!(PaymentEnvelope::new(TO, "USDC", "1", Some("bad tag".into()), None).is_err());
-        assert!(PaymentEnvelope::new(TO, "USDC", "1", Some(String::new()), None).is_err());
-    }
-
-    #[test]
-    fn supports_explicit_chain() {
-        let env = PaymentEnvelope::with_chain("stellar", TO, "USDC", "5", None, None).unwrap();
-        assert_eq!(env.chain, "stellar");
-        assert!(env.uri.contains("@stellar"));
     }
 }

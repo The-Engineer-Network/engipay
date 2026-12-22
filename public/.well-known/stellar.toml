@@ -1,0 +1,5 @@
+# Stellar TOML for EngiPay
+# Publishes the SEP-7 URI request signing key so wallets can verify
+# that a payment link originated from EngiPay.
+
+URI_REQUEST_SIGNING_KEY = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"
