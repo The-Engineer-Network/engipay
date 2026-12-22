@@ -13,6 +13,9 @@ engipay-ledger = { workspace = true, features = ["postgres"] }
 anyhow.workspace = true
 # Internal HTTP API the api service calls (POST /internal/estimate-fee).
 axum.workspace = true
+# Descriptor-wallet signing for Bitcoin withdrawals (issue #814).
+bdk_wallet = { version = "1.0", features = ["rusqlite"] }
+bitcoin = "0.32"
 chrono.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
