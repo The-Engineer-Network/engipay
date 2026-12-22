@@ -26,10 +26,10 @@ use engipay_chain::stellar::horizon::cursor_for_ledger;
 use engipay_chain::stellar::payment::{
     CustodySigner, LocalTestnetSigner, PaymentRequest, StellarSigner,
 };
-use engipay_chain::stellar::watcher::UnsupportedDepositRefunder;
 use engipay_chain::stellar::soroban::{
     DEFAULT_SOROBAN_POLL, SOROBAN_CHAIN_KEY, watch_soroban_transfers,
 };
+use engipay_chain::stellar::watcher::UnsupportedDepositRefunder;
 use engipay_chain::stellar::{StellarClient, StellarConfig, StellarNetwork};
 use engipay_chain::workers::balance_monitor::BalanceMonitorWorker;
 use engipay_chain::workers::reconcile::{DEFAULT_INTERVAL as RECONCILE_INTERVAL, ReconcileWorker};
@@ -360,7 +360,54 @@ async fn watch() -> anyhow::Result<()> {
         // Build a fresh StellarClient for the reconciler (StellarClient is not
         // Clone, and the deposit watcher needs its own to avoid shared state).
         if let Ok(Some(reconcile_stellar)) = stellar_client() {
+            // Attach the optional Base and Bitcoin clients so reconciliation
+            // covers every configured chain, not only Stellar: the run's
+            // metrics and alerts are per chain and asset.
+            let reconcile_base = match (env::var("BASE_RPC_URL"), env::var("BASE_CUSTODY_ADDRESS"))
+            {
+                (Ok(rpc), Ok(addresses)) => {
+                    let addresses: Vec<String> = addresses
+                        .split(',')
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    engipay_chain::evm::BaseClient::new(
+                        engipay_chain::evm::BaseNetwork::Base,
+                        rpc,
+                        &addresses,
+                    )
+                    .ok()
+                    .map(|client| client.with_eurc_enabled(eurc_enabled()))
+                }
+                _ => None,
+            };
+            let reconcile_bitcoin = match (
+                env::var("BITCOIN_ESPLORA_URL"),
+                env::var("BITCOIN_CUSTODY_ADDRESS"),
+            ) {
+                (Ok(url), Ok(addresses)) => {
+                    let addresses: Vec<String> = addresses
+                        .split(',')
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    Some(engipay_chain::bitcoin::BitcoinEsploraClient::new(
+                        url,
+                        engipay_chain::bitcoin::UtxoWatcher::new(),
+                        addresses,
+                    ))
+                }
+                _ => None,
+            };
             let worker = ReconcileWorker::new(p.clone(), reconcile_stellar);
+            let worker = match reconcile_base {
+                Some(client) => worker.with_base(client),
+                None => worker,
+            };
+            let worker = match reconcile_bitcoin {
+                Some(client) => worker.with_bitcoin(client),
+                None => worker,
+            };
             let token = reconcile_shutdown.clone();
             tokio::spawn(async move {
                 worker.run(reconcile_interval, token).await;

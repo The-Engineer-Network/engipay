@@ -5,8 +5,11 @@
 //!   2. Queries `ledger_postings` for the total user liability per asset.
 //!   3. Computes `discrepancy = custody_balance - ledger_liability`.
 //!   4. Persists the result in `reconciliation_runs`.
-//!   5. Logs at `error!` if the discrepancy is negative (shortfall) or exceeds
-//!      the configured surplus tolerance, so alert pipelines can fire.
+//!   5. Raises an operator alert through [`crate::alert`] when the discrepancy
+//!      exceeds the per-asset alert threshold, deduplicated so the same drift is
+//!      reported once until it changes or clears, and when a run fails twice in
+//!      a row. The latest run per chain and asset is published on the metrics
+//!      endpoint.
 //!
 //! The worker follows the same `run()` + `tick()` pattern as
 //! [`super::withdrawal::WithdrawalWorker`] and uses a [`CancellationToken`] for
@@ -14,7 +17,7 @@
 
 use std::time::Duration;
 
-use engipay_core::Asset;
+use engipay_core::{Asset, Chain};
 use engipay_ledger::postgres::PostgresLedgerStore;
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
@@ -59,6 +62,15 @@ impl AssetReport {
     }
 }
 
+/// Lowercase Prometheus label for a chain, matching `Chain`'s serde form.
+pub fn chain_label(chain: Chain) -> &'static str {
+    match chain {
+        Chain::Base => "base",
+        Chain::Bitcoin => "bitcoin",
+        Chain::Stellar => "stellar",
+    }
+}
+
 /// Errors that can occur during a reconciliation tick.
 #[derive(Debug, thiserror::Error)]
 pub enum ReconcileError {
@@ -79,6 +91,7 @@ pub struct ReconcileWorker {
     base: Option<BaseClient>,
     bitcoin: Option<BitcoinEsploraClient>,
     surplus_tolerance: i128,
+    alerter: crate::alert::AlertDispatcher,
 }
 
 impl ReconcileWorker {
@@ -93,6 +106,7 @@ impl ReconcileWorker {
             base: None,
             bitcoin: None,
             surplus_tolerance,
+            alerter: crate::alert::AlertDispatcher::from_env(),
         }
     }
 
@@ -105,6 +119,12 @@ impl ReconcileWorker {
     /// Attaches a Bitcoin Esplora client so BTC is reconciled each tick.
     pub fn with_bitcoin(mut self, client: BitcoinEsploraClient) -> Self {
         self.bitcoin = Some(client);
+        self
+    }
+
+    /// Replaces the alert dispatcher; tests use this to observe alerts.
+    pub fn with_alerter(mut self, alerter: crate::alert::AlertDispatcher) -> Self {
+        self.alerter = alerter;
         self
     }
 
@@ -129,10 +149,14 @@ impl ReconcileWorker {
 
             match self.tick().await {
                 Ok(reports) => {
+                    self.alerter.note_run_succeeded().await;
                     info!(assets = reports.len(), "reconciliation run complete");
                 }
                 Err(error) => {
                     warn!(%error, "reconciliation run failed; will retry next interval");
+                    // Two failures in a row raise an operator alert, delivered
+                    // once per streak.
+                    self.alerter.note_run_failed().await;
                 }
             }
         }
@@ -145,7 +169,8 @@ impl ReconcileWorker {
     /// tolerance.
     pub async fn tick(&self) -> Result<Vec<AssetReport>, ReconcileError> {
         // --- 1. Fetch on-chain custody balances from all configured chains ---
-        let mut chain_map: std::collections::HashMap<Asset, i128> = std::collections::HashMap::new();
+        let mut chain_map: std::collections::HashMap<Asset, i128> =
+            std::collections::HashMap::new();
 
         // Stellar (always present).
         for (asset, balance) in self.stellar.custody_balances().await? {
@@ -201,7 +226,21 @@ impl ReconcileWorker {
 
             let report = AssetReport::new(asset, ledger_liability, custody_balance);
 
-            // --- 3. Emit alert logs ---
+            // --- 3. Publish the latest run per chain and asset on /metrics ---
+            // The reconciliation itself is asset-level (one liability per
+            // currency), so the same sample is exposed under every network the
+            // asset lives on.
+            for chain in asset.networks() {
+                crate::metrics::set_reconciliation_run(
+                    chain_label(*chain),
+                    asset.symbol(),
+                    report.ledger_liability,
+                    report.custody_balance,
+                    report.discrepancy,
+                );
+            }
+
+            // --- 4. Emit alert logs and raise the deduplicated webhook alert ---
             if report.discrepancy < 0 {
                 error!(
                     %asset,
@@ -211,25 +250,6 @@ impl ReconcileWorker {
                     alert            = "custody_reconciliation_shortfall",
                     "RECONCILIATION: custody balance is below ledger liabilities — shortfall requires immediate review"
                 );
-                if let Ok(url) = std::env::var("RECONCILIATION_WEBHOOK_URL") {
-                    if !url.trim().is_empty() {
-                        let payload = serde_json::json!({
-                            "alert": "custody_reconciliation_shortfall",
-                            "asset": report.asset.symbol(),
-                            "ledger_liability_minor": report.ledger_liability.to_string(),
-                            "custody_balance_minor": report.custody_balance.to_string(),
-                            "discrepancy_minor": report.discrepancy.to_string()
-                        });
-                        match reqwest::Client::new().post(url).json(&payload).send().await {
-                            Ok(response) if response.status().is_success() => {}
-                            Ok(response) => warn!(
-                                status = %response.status(),
-                                "reconciliation webhook returned an error status"
-                            ),
-                            Err(error) => warn!(%error, "could not deliver reconciliation webhook"),
-                        }
-                    }
-                }
             } else if report.discrepancy > self.surplus_tolerance {
                 warn!(
                     %asset,
@@ -249,7 +269,18 @@ impl ReconcileWorker {
                 );
             }
 
-            // --- 4. Persist the run ---
+            // The dispatcher stays silent when the drift is inside the
+            // per-asset threshold or unchanged since the previous alert.
+            self.alerter
+                .observe_run(
+                    report.asset,
+                    report.ledger_liability,
+                    report.custody_balance,
+                    report.discrepancy,
+                )
+                .await;
+
+            // --- 5. Persist the run ---
             self.store
                 .record_reconciliation_run(asset.symbol(), ledger_liability, custody_balance)
                 .await?;
@@ -284,5 +315,27 @@ mod tests {
     fn asset_report_balanced() {
         let r = AssetReport::new(Asset::Xlm, 9_999, 9_999);
         assert_eq!(r.discrepancy, 0);
+    }
+
+    #[test]
+    fn chain_labels_match_the_network_names() {
+        assert_eq!(chain_label(Chain::Base), "base");
+        assert_eq!(chain_label(Chain::Bitcoin), "bitcoin");
+        assert_eq!(chain_label(Chain::Stellar), "stellar");
+    }
+
+    #[test]
+    fn every_asset_publishes_metrics_on_each_of_its_networks() {
+        for asset in Asset::ALL {
+            assert!(!asset.networks().is_empty());
+            for chain in asset.networks() {
+                // The label must be one of the three known chain names, so a
+                // metrics row for (chain, asset) always carries a real chain.
+                assert!(matches!(
+                    chain_label(*chain),
+                    "base" | "bitcoin" | "stellar"
+                ));
+            }
+        }
     }
 }

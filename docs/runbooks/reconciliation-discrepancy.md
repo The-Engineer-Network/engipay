@@ -1,10 +1,12 @@
 # Runbook: Reconciliation Discrepancy
 
-The `ReconcileWorker` runs once every 24 hours (configurable via `RECONCILE_INTERVAL_SECONDS`). It compares EngiPay's ledger liabilities — what the ledger says is owed to users — against the on-chain custody balance for each Stellar asset. Any gap is logged and recorded in `reconciliation_runs`.
+The `ReconcileWorker` runs once every 24 hours (configurable via `RECONCILE_INTERVAL_SECONDS`). It compares EngiPay's ledger liabilities — what the ledger says is owed to users — against the on-chain custody balance for each asset. Any gap is logged, recorded in `reconciliation_runs`, and raised as an operator alert when it exceeds the asset's alert threshold.
 
 A **shortfall** (custody balance below ledger liability) means the chain holds less than it owes users. This is the most serious case and requires immediate action.
 
 A **surplus** (custody balance above ledger liability) usually means unprocessed inbound deposits or a float from collected fees, but a large one may indicate an accounting bug.
+
+A **failed run** (the worker could not read a chain or the ledger) is retried on the next interval; two failures in a row raise an alert too, because a reconciliation that cannot run is itself an incident.
 
 ---
 
@@ -12,7 +14,30 @@ A **surplus** (custody balance above ledger liability) usually means unprocessed
 
 - Log alert with field `alert = "custody_reconciliation_shortfall"` at `error` level.
 - Log warning with no alert field: `RECONCILIATION: custody surplus exceeds tolerance`.
+- Webhook alert delivered to `RECONCILIATION_WEBHOOK_URL` (Slack/Discord-compatible JSON) with an `alert` field of `custody_reconciliation_discrepancy`, `custody_reconciliation_cleared`, or `reconciliation_run_failed`.
 - A user reports a balance that does not match their on-chain activity.
+
+---
+
+## Step 0: Alert thresholds, repeats, and metrics
+
+A discrepancy alerts when its magnitude exceeds the asset's threshold:
+
+```bash
+# In the chain service's environment
+RECONCILE_ALERT_THRESHOLD=0                       # every drift alerts
+RECONCILE_ALERT_THRESHOLD_USDC=1000000            # 1 USDC for USDC only
+```
+
+Per-asset variables (`RECONCILE_ALERT_THRESHOLD_<SYMBOL>`) win over the shared one; both default to zero. The same discrepancy value alerts once and stays silent on later runs until the value changes or the drift returns inside the threshold, which sends a single `custody_reconciliation_cleared` alert.
+
+The latest run per chain and asset is exposed on the chain service metrics endpoint:
+
+```bash
+curl -s http://127.0.0.1:8081/metrics | grep chain_reconciliation_discrepancy_minor
+```
+
+Each row is labelled `chain` and `asset`; the value is `custody_balance - ledger_liability` in the asset's smallest unit, and the reconciliation is asset-level across the networks that asset lives on.
 
 ---
 
@@ -205,7 +230,7 @@ If you have a known standing surplus (e.g. from fees) that generates noise, rais
 RECONCILE_SURPLUS_TOLERANCE=50000000  # 5 XLM in stroops
 ```
 
-The reconciler warns only when `discrepancy > RECONCILE_SURPLUS_TOLERANCE`. A shortfall always alerts regardless of this value.
+The reconciler warns only when `discrepancy > RECONCILE_SURPLUS_TOLERANCE`. Webhook alerting is governed separately by the alert thresholds in Step 0.
 
 ---
 
