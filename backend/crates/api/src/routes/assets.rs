@@ -1,7 +1,7 @@
 use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
-use engipay_core::{Asset, Chain};
+use engipay_core::Chain;
 use serde::Serialize;
 
 use crate::AppState;
@@ -12,8 +12,8 @@ pub fn routes() -> Router<AppState> {
 
 #[derive(Debug, Serialize)]
 pub struct AssetInfo {
-    pub symbol: &'static str,
-    pub name: &'static str,
+    pub symbol: String,
+    pub name: String,
     /// Precision the ledger stores and reports balances in.
     pub decimals: u32,
     /// Every network this asset can be deposited from or withdrawn to.
@@ -27,24 +27,24 @@ pub struct NetworkInfo {
     pub decimals: u32,
 }
 
-/// The assets EngiPay supports, from the single definition in `engipay-core`,
+/// The assets EngiPay supports, read from the database-backed asset registry
 /// so the app never shows an asset or network the backend cannot move.
 async fn list_assets(State(state): State<AppState>) -> Json<Vec<AssetInfo>> {
     Json(
-        Asset::ALL
+        state
+            .asset_registry
+            .enabled_assets()
             .into_iter()
-            .filter(|&asset| asset != Asset::Eurc || state.config.eurc_enabled)
             .map(|asset| AssetInfo {
-                symbol: asset.symbol(),
-                name: asset.name(),
-                decimals: asset.decimals(),
+                symbol: asset.code.clone(),
+                name: asset.name.clone(),
+                decimals: asset.decimals,
                 networks: asset
-                    .networks()
+                    .chains
                     .iter()
-                    .filter_map(|&chain| {
-                        asset
-                            .network_decimals(chain)
-                            .map(|decimals| NetworkInfo { chain, decimals })
+                    .map(|chain| NetworkInfo {
+                        chain: chain.chain,
+                        decimals: chain.decimals,
                     })
                     .collect(),
             })
