@@ -49,6 +49,55 @@ pub static DLQ_SIZE: AtomicU64 = AtomicU64::new(0);
 pub static WITHDRAWALS_SENT: AtomicU64 = AtomicU64::new(0);
 pub static WITHDRAWALS_FAILED: AtomicU64 = AtomicU64::new(0);
 
+// ── Reconciliation metrics ───────────────────────────────────────────────────
+
+/// Reconciliation runs that completed successfully since start.
+pub static RECONCILE_RUNS_COMPLETED: AtomicU64 = AtomicU64::new(0);
+/// Reconciliation runs that failed since start.
+pub static RECONCILE_RUNS_FAILED: AtomicU64 = AtomicU64::new(0);
+/// Reconciliation alerts delivered to the webhook since start.
+pub static RECONCILIATION_ALERTS_SENT: AtomicU64 = AtomicU64::new(0);
+
+/// The latest reconciliation run for one `(chain, asset)` pair.
+struct ReconciliationSnapshot {
+    /// Custody held on this chain, in the asset's smallest unit.
+    custody_balance_minor: i128,
+    /// Ledger liability for the asset, in its smallest unit.
+    ledger_liability_minor: i128,
+    /// `custody_balance - ledger_liability` for the asset.
+    discrepancy_minor: i128,
+}
+
+static RECONCILIATION_SNAPSHOTS: LazyLock<
+    Mutex<BTreeMap<(String, String), ReconciliationSnapshot>>,
+> = LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// Records the latest reconciliation run for one chain-and-asset pair.
+///
+/// `custody_balance_minor` is the balance held on `chain`; the liability and
+/// discrepancy are the asset-wide values the run computed, so the same pair of
+/// values repeats on every chain label an asset is reconciled on. The rendered
+/// help text says so explicitly, because summing those gauges across chains
+/// would double-count multi-network assets such as USDC.
+pub fn set_reconciliation_run(
+    chain: &str,
+    asset: &str,
+    custody_balance_minor: i128,
+    ledger_liability_minor: i128,
+    discrepancy_minor: i128,
+) {
+    if let Ok(mut snapshots) = RECONCILIATION_SNAPSHOTS.lock() {
+        snapshots.insert(
+            (chain.to_owned(), asset.to_owned()),
+            ReconciliationSnapshot {
+                custody_balance_minor,
+                ledger_liability_minor,
+                discrepancy_minor,
+            },
+        );
+    }
+}
+
 // ── Renderer ─────────────────────────────────────────────────────────────────
 
 /// Renders all metrics in Prometheus text exposition format (version 0.0.4).
@@ -127,12 +176,55 @@ pub fn render() -> String {
         ],
     );
 
+    out.push_str(
+        "# HELP chain_reconciliation_runs_total Reconciliation runs split by outcome.\n# TYPE chain_reconciliation_runs_total counter\n",
+    );
+    for (outcome, value) in [
+        ("completed", RECONCILE_RUNS_COMPLETED.load(Relaxed)),
+        ("failed", RECONCILE_RUNS_FAILED.load(Relaxed)),
+    ] {
+        out.push_str(&format!(
+            "chain_reconciliation_runs_total{{outcome=\"{outcome}\"}} {value}\n"
+        ));
+    }
+
+    write_simple(
+        &mut out,
+        "chain_reconciliation_alerts_sent_total",
+        "counter",
+        "Reconciliation alerts delivered to the webhook since start.",
+        RECONCILIATION_ALERTS_SENT.load(Relaxed),
+    );
+
     if let Ok(balances) = HOT_WALLET_BALANCES.lock() {
         out.push_str("# HELP chain_hot_wallet_balance_minor Current hot-wallet balance in the asset's smallest unit.\n");
         out.push_str("# TYPE chain_hot_wallet_balance_minor gauge\n");
         for ((chain, asset), value) in balances.iter() {
             out.push_str(&format!(
                 "chain_hot_wallet_balance_minor{{chain=\"{chain}\",asset=\"{asset}\"}} {value}\n"
+            ));
+        }
+    }
+
+    if let Ok(snapshots) = RECONCILIATION_SNAPSHOTS.lock() {
+        out.push_str("# HELP chain_reconciliation_custody_balance_minor Custody held on this chain for the asset, in its smallest unit, from the latest reconciliation run.\n");
+        out.push_str("# TYPE chain_reconciliation_custody_balance_minor gauge\n");
+        out.push_str("# HELP chain_reconciliation_ledger_liability_minor Ledger liability for the asset from the latest reconciliation run. The value is asset-wide, so it repeats on every chain label of the asset; do not sum across chains.\n");
+        out.push_str("# TYPE chain_reconciliation_ledger_liability_minor gauge\n");
+        out.push_str("# HELP chain_reconciliation_discrepancy_minor Custody minus ledger liability for the asset from the latest reconciliation run; negative means a shortfall. The value is asset-wide, so it repeats on every chain label of the asset; do not sum across chains.\n");
+        out.push_str("# TYPE chain_reconciliation_discrepancy_minor gauge\n");
+        for ((chain, asset), snapshot) in snapshots.iter() {
+            out.push_str(&format!(
+                "chain_reconciliation_custody_balance_minor{{chain=\"{chain}\",asset=\"{asset}\"}} {}\n",
+                snapshot.custody_balance_minor
+            ));
+            out.push_str(&format!(
+                "chain_reconciliation_ledger_liability_minor{{chain=\"{chain}\",asset=\"{asset}\"}} {}\n",
+                snapshot.ledger_liability_minor
+            ));
+            out.push_str(&format!(
+                "chain_reconciliation_discrepancy_minor{{chain=\"{chain}\",asset=\"{asset}\"}} {}\n",
+                snapshot.discrepancy_minor
             ));
         }
     }
@@ -173,6 +265,44 @@ mod tests {
         assert!(output.contains("chain_dlq_size"));
         assert!(output.contains("chain_last_processed_ledger"));
         assert!(output.contains("chain_withdrawals_total"));
+        assert!(output.contains("chain_reconciliation_runs_total"));
+        assert!(output.contains("chain_reconciliation_alerts_sent_total"));
+    }
+
+    #[test]
+    fn the_latest_reconciliation_run_is_exposed_per_chain_and_asset() {
+        // Values unique to this test keep the shared static predictable.
+        set_reconciliation_run("stellar", "XLM", 1_004, 1_009, 5);
+        set_reconciliation_run("base", "USDC", 2_000, 2_100, 100);
+        let output = render();
+        assert!(output.contains(
+            "chain_reconciliation_custody_balance_minor{chain=\"stellar\",asset=\"XLM\"} 1004"
+        ));
+        assert!(output.contains(
+            "chain_reconciliation_ledger_liability_minor{chain=\"base\",asset=\"USDC\"} 2100"
+        ));
+        assert!(
+            output.contains(
+                "chain_reconciliation_discrepancy_minor{chain=\"base\",asset=\"USDC\"} 100"
+            )
+        );
+        // A later run for the same pair replaces the earlier snapshot.
+        set_reconciliation_run("stellar", "XLM", 1_009, 1_009, 0);
+        let output = render();
+        assert!(
+            output.contains(
+                "chain_reconciliation_discrepancy_minor{chain=\"stellar\",asset=\"XLM\"} 0"
+            )
+        );
+    }
+
+    #[test]
+    fn a_shortfall_discrepancy_renders_with_its_sign() {
+        set_reconciliation_run("stellar", "USDC", 900, 1_000, -100);
+        let output = render();
+        assert!(output.contains(
+            "chain_reconciliation_discrepancy_minor{chain=\"stellar\",asset=\"USDC\"} -100"
+        ));
     }
 
     #[test]
