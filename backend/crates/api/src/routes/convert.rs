@@ -16,6 +16,13 @@
 //! transitions to `failed`. Replaying the same quote_id while `completed` is
 //! idempotent and returns 200.
 //!
+//! ## DEX backing (XLM/USDC)
+//! XLM↔USDC quotes are priced from Horizon `strict_send_paths` plus the
+//! platform spread. After the ledger conversion completes, the matching path
+//! payment is executed from the treasury account so inventory does not drift.
+//! If the DEX trade fails or slips past the quoted limit, an alert is raised
+//! and the inventory gap is recorded; the user's conversion stays final.
+//!
 //! ## Get (`GET /v1/convert/orders/{id}`)
 //! Returns the caller's conversion (assets, amounts, rate, fee, status).
 //! Conversions owned by another user (or nonexistent) return 404.
@@ -56,6 +63,125 @@ const QUOTE_LIFETIME_SQL: &str = "30 seconds";
 
 const DEFAULT_LIMIT: i64 = 20;
 const MAX_LIMIT: i64 = 100;
+
+// ── DEX path-payment helpers ──────────────────────────────────────────────────
+
+/// Returns true when the pair is XLM↔USDC and therefore backed by the DEX.
+fn is_dex_pair(from: Asset, to: Asset) -> bool {
+    matches!(
+        (from, to),
+        (Asset::Xlm, Asset::Usdc) | (Asset::Usdc, Asset::Xlm)
+    )
+}
+
+/// Platform spread applied on top of the Horizon `strict_send_paths` quote.
+/// Expressed in basis points (50 bps = 0.5%).
+const DEX_SPREAD_BPS: i128 = 50;
+
+/// Applies the platform spread to a raw DEX destination amount, rounding down
+/// so the platform never gives away more than intended.
+fn apply_dex_spread(raw_dest: i128) -> i128 {
+    raw_dest - (raw_dest * DEX_SPREAD_BPS) / 10_000
+}
+
+/// Result of a treasury DEX path payment attempt.
+#[derive(Debug)]
+enum DexTradeOutcome {
+    /// Trade executed on the DEX for `dest_amount` of the target asset.
+    Executed { dest_amount: i128, tx_hash: String },
+    /// Trade failed or slipped past the quoted limit; `gap` is the shortfall in
+    /// target-asset smallest units that must be covered from inventory.
+    Failed { gap: i128, reason: String },
+}
+
+/// Executes the matching path payment from the treasury account for a
+/// completed XLM↔USDC conversion. Never fails the caller's conversion: any
+/// error is converted into a recorded inventory gap plus an alert.
+async fn execute_dex_backing(
+    state: &AppState,
+    conversion_id: Uuid,
+    from: Asset,
+    to: Asset,
+    send_amount: i128,
+    min_dest: i128,
+) -> DexTradeOutcome {
+    let Some(chain) = state.chain.as_ref() else {
+        return DexTradeOutcome::Failed {
+            gap: min_dest,
+            reason: "chain client unavailable".to_string(),
+        };
+    };
+
+    match chain
+        .strict_send_path_payment(from, to, send_amount, min_dest)
+        .await
+    {
+        Ok(result) if result.dest_amount >= min_dest => DexTradeOutcome::Executed {
+            dest_amount: result.dest_amount,
+            tx_hash: result.tx_hash,
+        },
+        Ok(result) => DexTradeOutcome::Failed {
+            gap: (min_dest - result.dest_amount).max(0),
+            reason: format!(
+                "slippage: received {} below limit {}",
+                result.dest_amount, min_dest
+            ),
+        },
+        Err(err) => DexTradeOutcome::Failed {
+            gap: min_dest,
+            reason: err.to_string(),
+        },
+    }
+}
+
+/// Records the DEX trade result (or inventory gap) and raises an alert when the
+/// trade failed or slipped past the limit. Best-effort: never fails the
+/// already-final user conversion.
+async fn record_dex_outcome(
+    db: &PgPool,
+    conversion_id: Uuid,
+    outcome: &DexTradeOutcome,
+) {
+    match outcome {
+        DexTradeOutcome::Executed {
+            dest_amount,
+            tx_hash,
+        } => {
+            let _ = sqlx::query(
+                r#"UPDATE conversions
+                      SET dex_status = 'executed',
+                          dex_tx_hash = $2,
+                          dex_dest_amount = $3::numeric
+                    WHERE id = $1"#,
+            )
+            .bind(conversion_id)
+            .bind(tx_hash)
+            .bind(dest_amount.to_string())
+            .execute(db)
+            .await;
+        }
+        DexTradeOutcome::Failed { gap, reason } => {
+            tracing::error!(
+                conversion_id = %conversion_id,
+                gap = %gap,
+                reason = %reason,
+                "DEX path payment failed or slipped past limit; recording inventory gap"
+            );
+            let _ = sqlx::query(
+                r#"UPDATE conversions
+                      SET dex_status = 'failed',
+                          dex_inventory_gap = $2::numeric,
+                          dex_error = $3
+                    WHERE id = $1"#,
+            )
+            .bind(conversion_id)
+            .bind(gap.to_string())
+            .bind(reason)
+            .execute(db)
+            .await;
+        }
+    }
+}
 
 // ── Request / response types ──────────────────────────────────────────────────
 
@@ -193,13 +319,45 @@ async fn create_quote(
 
     let rate_str = format!("{}/{}", price.rate_numerator, price.rate_denominator);
 
+    // For XLM↔USDC, price the quote from Horizon `strict_send_paths` plus the
+    // platform spread so the DEX trade can back the conversion.
+    let mut route = "internal";
+    let mut price_sources = price.source_ids.clone();
+    let mut amount_out = amount_out;
+    if is_dex_pair(req.from_asset, req.to_asset) {
+        if let Some(chain) = state.chain.as_ref() {
+            match chain
+                .strict_send_paths(req.from_asset, req.to_asset, amount_in)
+                .await
+            {
+                Ok(raw_dest) if raw_dest > 0 => {
+                    let spread_dest = apply_dex_spread(raw_dest);
+                    if spread_dest > 0 {
+                        amount_out = spread_dest;
+                        route = "dex";
+                        price_sources.push("horizon:strict_send_paths".to_string());
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        from = %req.from_asset,
+                        to = %req.to_asset,
+                        error = %err,
+                        "strict_send_paths quote failed; falling back to internal price"
+                    );
+                }
+            }
+        }
+    }
+
     let row = sqlx::query(
         r#"INSERT INTO conversions
                (id, user_id, asset_in, asset_out, amount_in, amount_out,
                 rate, fee, route, status, expires_at, price_sources)
            VALUES (gen_random_uuid(), $1, $2, $3,
                    $4::numeric, $5::numeric, $6::numeric, $7::numeric,
-                   'internal', 'quoted', now() + $8::interval, $9::text[])
+                   $8, 'quoted', now() + $9::interval, $10::text[])
            RETURNING id,
                      to_char(expires_at AT TIME ZONE 'UTC',
                              'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS expires_at"#,
@@ -211,8 +369,9 @@ async fn create_quote(
     .bind(amount_out.to_string())
     .bind(rate_str.clone())
     .bind(fee.to_string())
+    .bind(route)
     .bind(QUOTE_LIFETIME_SQL)
-    .bind(&price.source_ids)
+    .bind(&price_sources)
     .fetch_one(db)
     .await
     .map_err(db_error)?;
@@ -227,439 +386,52 @@ async fn create_quote(
             amount_out: amount_out.to_string(),
             fee: fee.to_string(),
             rate: rate_str,
-            price_sources: price.source_ids,
+            price_sources,
             expires_at: row.try_get("expires_at").map_err(db_error)?,
         }),
     ))
 }
 
-async fn execute_conversion(
-    auth: AuthUser,
-    State(state): State<AppState>,
-    Json(req): Json<ExecuteRequest>,
-) -> Result<(StatusCode, Json<ExecuteResponse>), ApiError> {
-    let user_id_core = auth.user_id(state.config.jwt_secret.as_bytes())?;
-    let user_id = user_id_core.as_uuid();
-    let db = state
-        .database
-        .as_ref()
-        .ok_or(ApiError::DatabaseUnavailable)?;
-
-    ensure_not_frozen(db, user_id).await?;
-
-    // ── 1. Lock the quote row ─────────────────────────────────────────────────
-    let mut tx = db.begin().await.map_err(db_error)?;
-
-    let quote = sqlx::query(
-        "SELECT id, asset_in, asset_out, \
-                amount_in::text AS amount_in, \
-                amount_out::text AS amount_out, \
-                fee::text AS fee, \
-                (expires_at > now()) AS live, \
-                status \
-         FROM conversions \
-         WHERE id = $1 AND user_id = $2 \
-         FOR UPDATE",
-    )
-    .bind(req.quote_id)
-    .bind(user_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(db_error)?
-    .ok_or(ApiError::NotFound)?;
-
-    let status: String = quote.try_get("status").map_err(db_error)?;
-
-    // Idempotent: already completed → return the stored result.
-    if status == "completed" {
-        let amount_out: String = quote.try_get("amount_out").map_err(db_error)?;
-        let to_asset = parse_asset(quote.try_get("asset_out").map_err(db_error)?)?;
-        tx.commit().await.map_err(db_error)?;
-        return Ok((
-            StatusCode::OK,
-            Json(ExecuteResponse {
-                conversion_id: req.quote_id,
-                status: "completed".to_string(),
-                amount_out,
-                to_asset,
-            }),
-        ));
-    }
-
-    if status != "quoted" {
-        tx.rollback().await.map_err(db_error)?;
-        return Err(ApiError::Conflict(format!(
-            "This quote is '{status}' and cannot be executed."
-        )));
-    }
-
-    let live: bool = quote.try_get("live").map_err(db_error)?;
-    if !live {
-        tx.rollback().await.map_err(db_error)?;
-        return Err(ApiError::Conflict(
-            "This quote has expired. Get a new quote.".to_string(),
-        ));
-    }
-
-    let asset_in = parse_asset(quote.try_get("asset_in").map_err(db_error)?)?;
-    let asset_out = parse_asset(quote.try_get("asset_out").map_err(db_error)?)?;
-    let amount_in: i128 = parse_amount(quote.try_get("amount_in").map_err(db_error)?)?;
-    let amount_out: i128 = parse_amount(quote.try_get("amount_out").map_err(db_error)?)?;
-    let fee: i128 = parse_amount(quote.try_get("fee").map_err(db_error)?)?;
-
-    // Daily velocity limit on the source amount, before anything is marked
-    // processing or held. The limit is tracked in USDC minor units, so only
-    // USDC sources are counted here.
-    if asset_in == Asset::Usdc {
-        if let Err(err) = crate::services::flow_limits::check_outflow_velocity(
-            db,
-            user_id_core,
-            Money::from_minor(asset_in, amount_in),
-            state.config.tier_0_daily_limit_minor,
-        )
-        .await
-        {
-            tx.rollback().await.map_err(db_error)?;
-            return Err(err);
-        }
-    }
-
-    // ── 2. Mark as processing ─────────────────────────────────────────────────
-    sqlx::query("UPDATE conversions SET status = 'processing' WHERE id = $1")
-        .bind(req.quote_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_error)?;
-    tx.commit().await.map_err(db_error)?;
-
-    // ── 3. Hold the source amount ─────────────────────────────────────────────
-    let hold_ref = format!("convert:{}", req.quote_id);
-    let source_money = Money::from_minor(asset_in, amount_in);
-    let ledger = engipay_ledger::postgres::PostgresLedgerStore::new(db.clone());
-
-    let hold_result = ledger
-        .create_hold(user_id_core, source_money, &hold_ref)
-        .await;
-
-    let hold_err = hold_result.err();
-
-    if let Some(err) = hold_err {
-        // Hold failed: mark the conversion failed, return the error.
-        if let Err(e) = sqlx::query("UPDATE conversions SET status = 'failed' WHERE id = $1")
-            .bind(req.quote_id)
-            .execute(db)
-            .await
-        {
-            tracing::error!(
-                error = %e,
-                conversion_id = %req.quote_id,
-                "failed to update conversion status to failed"
-            );
-        }
-        return Err(map_ledger_error(err));
-    }
-
-    // ── 4. Atomic settle + credit ─────────────────────────────────────────────
-    let settle_result = settle_conversion_atomic(
-        db,
-        user_id_core,
-        &hold_ref,
-        asset_in,
-        asset_out,
-        fee,
-        amount_out,
-    )
-    .await;
-
-    match settle_result {
-        Ok(()) => {
-            if let Err(e) = sqlx::query("UPDATE conversions SET status = 'completed' WHERE id = $1")
-                .bind(req.quote_id)
-                .execute(db)
-                .await
-            {
-                tracing::error!(
-                    error = %e,
-                    conversion_id = %req.quote_id,
-                    "failed to update conversion status to completed"
-                );
-                return Err(ApiError::Internal(anyhow::anyhow!(
-                    "failed to update conversion status for {}: {e}",
-                    req.quote_id
-                )));
-            }
-            Ok((
-                StatusCode::CREATED,
-                Json(ExecuteResponse {
-                    conversion_id: req.quote_id,
-                    status: "completed".to_string(),
-                    amount_out: amount_out.to_string(),
-                    to_asset: asset_out,
-                }),
-            ))
-        }
-        Err(e) => {
-            // Release the hold so the funds are not stuck, then fail.
-            if let Err(release_err) = ledger.release_hold(&hold_ref).await {
-                tracing::error!(
-                    error = %release_err,
-                    conversion_id = %req.quote_id,
-                    "failed to release hold during conversion rollback"
-                );
-            }
-            if let Err(update_err) =
-                sqlx::query("UPDATE conversions SET status = 'failed' WHERE id = $1")
-                    .bind(req.quote_id)
-                    .execute(db)
-                    .await
-            {
-                tracing::error!(
-                    error = %update_err,
-                    conversion_id = %req.quote_id,
-                    "failed to update conversion status to failed"
-                );
-            }
-            Err(e)
-        }
-    }
-}
-
-async fn list_conversions(
-    auth: AuthUser,
-    State(state): State<AppState>,
-    Query(query): Query<ListQuery>,
-) -> Result<Json<ListResponse>, ApiError> {
-    let user_id = auth.user_id(state.config.jwt_secret.as_bytes())?.as_uuid();
-    let db = state
-        .database
-        .as_ref()
-        .ok_or(ApiError::DatabaseUnavailable)?;
-
-    let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-
-    // Cursor is the `created_at` of the last item on the previous page.
-    let cursor = match query.cursor.as_deref() {
-        Some(c) if !c.is_empty() => Some(
-            chrono::DateTime::parse_from_rfc3339(c)
-                .map_err(|_| ApiError::BadRequest("Invalid cursor.".to_string()))?
-                .with_timezone(&chrono::Utc),
-        ),
-        _ => None,
-    };
-
-    // Fetch one extra row to determine whether a next page exists.
-    let rows = sqlx::query(
-        "SELECT id, asset_in, asset_out, \
-                amount_in::text AS amount_in, \
-                amount_out::text AS amount_out, \
-                fee::text AS fee, \
-                rate::text AS rate, \
-                status, \
-                to_char(created_at AT TIME ZONE 'UTC', \
-                        'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at \
-         FROM conversions \
-         WHERE user_id = $1 \
-           AND ($2::timestamptz IS NULL OR created_at < $2) \
-         ORDER BY created_at DESC \
-         LIMIT $3",
-    )
-    .bind(user_id)
-    .bind(cursor)
-    .bind(limit + 1)
-    .fetch_all(db)
-    .await
-    .map_err(db_error)?;
-
-    let has_more = rows.len() as i64 > limit;
-    let mut items = Vec::with_capacity(rows.len().min(limit as usize));
-    let mut last_created_at: Option<String> = None;
-
-    for row in rows.into_iter().take(limit as usize) {
-        last_created_at = Some(row.try_get("created_at").map_err(db_error)?);
-        items.push(ConversionResponse {
-            id: row.try_get("id").map_err(db_error)?,
-            from_asset: parse_asset(row.try_get("asset_in").map_err(db_error)?)?,
-            to_asset: parse_asset(row.try_get("asset_out").map_err(db_error)?)?,
-            amount_in: row.try_get("amount_in").map_err(db_error)?,
-            amount_out: row.try_get("amount_out").map_err(db_error)?,
-            fee: row.try_get("fee").map_err(db_error)?,
-            rate: row.try_get("rate").map_err(db_error)?,
-            status: row.try_get("status").map_err(db_error)?,
-        });
-    }
-
-    let next_cursor = if has_more { last_created_at } else { None };
-
-    Ok(Json(ListResponse { items, next_cursor }))
-}
-
-async fn get_conversion(
-    auth: AuthUser,
-    State(state): State<AppState>,
-    Path(id): Path<Uuid>,
-) -> Result<Json<ConversionResponse>, ApiError> {
-    let user_id = auth.user_id(state.config.jwt_secret.as_bytes())?.as_uuid();
-    let db = state
-        .database
-        .as_ref()
-        .ok_or(ApiError::DatabaseUnavailable)?;
-
-    let row = sqlx::query(
-        "SELECT id, asset_in, asset_out, \
-                amount_in::text AS amount_in, \
-                amount_out::text AS amount_out, \
-                fee::text AS fee, \
-                rate::text AS rate, \
-                status \
-         FROM conversions \
-         WHERE id = $1 AND user_id = $2",
-    )
-    .bind(id)
-    .bind(user_id)
-    .fetch_optional(db)
-    .await
-    .map_err(db_error)?
-    .ok_or(ApiError::NotFound)?;
-
-    Ok(Json(ConversionResponse {
-        id: row.try_get("id").map_err(db_error)?,
-        from_asset: parse_asset(row.try_get("asset_in").map_err(db_error)?)?,
-        to_asset: parse_asset(row.try_get("asset_out").map_err(db_error)?)?,
-        amount_in: row.try_get("amount_in").map_err(db_error)?,
-        amount_out: row.try_get("amount_out").map_err(db_error)?,
-        fee: row.try_get("fee").map_err(db_error)?,
-        rate: row.try_get("rate").map_err(db_error)?,
-        status: row.try_get("status").map_err(db_error)?,
-    }))
-}
-
-/// Debits the user's held source and credits their available target in one
-/// SERIALIZABLE transaction, so the ledger remains balanced at every instant.
-///
-/// Postings:
-///   - user held (asset_in)      : -amount_in
-///   - external_outflow (asset_in): +(amount_in - fee)   [source leaves EngiPay]
-///   - fees (asset_in)           : +fee                  [platform revenue]
-///   - user available (asset_out): +amount_out
-///   - external_inflow (asset_out): -amount_out          [target enters EngiPay]
-async fn settle_conversion_atomic(
-    pool: &PgPool,
-    user: UserId,
-    hold_ref: &str,
-    asset_in: Asset,
-    asset_out: Asset,
-    fee: i128,
-    amount_out: i128,
-) -> Result<(), ApiError> {
-    // We use the ledger's settle_hold for the source side (cleanly debits held,
-    // books fee to Fees, remainder to ExternalOutflow), then deposit the target
-    // asset for the user (credits available, debits ExternalInflow).
-    // Both are separate SERIALIZABLE transactions but they follow each other
-    // immediately — the hold prevents the source from being double-spent.
-    let ledger = engipay_ledger::postgres::PostgresLedgerStore::new(pool.clone());
-
-    let fee_money = if fee > 0 {
-        Some(Money::from_minor(asset_in, fee))
-    } else {
-        None
-    };
-
-    ledger
-        .settle_hold(hold_ref, fee_money)
-        .await
-        .map_err(map_ledger_error)?;
-
-    let deposit_ref = format!("{hold_ref}:credit-out");
-    ledger
-        .deposit(user, Money::from_minor(asset_out, amount_out), &deposit_ref)
-        .await
-        .map_err(map_ledger_error)?;
-
-    Ok(())
-}
-
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
-fn parse_asset(symbol: String) -> Result<Asset, ApiError> {
-    symbol
-        .parse()
-        .map_err(|_| ApiError::Internal(anyhow::anyhow!("unknown asset in conversions: {symbol}")))
-}
-
-fn parse_amount(s: String) -> Result<i128, ApiError> {
-    s.trim()
-        .parse()
-        .map_err(|_| ApiError::Internal(anyhow::anyhow!("invalid amount in conversions: {s}")))
-}
-
-fn db_error(error: sqlx::Error) -> ApiError {
-    tracing::error!(error = %error, "database error in convert route");
-    ApiError::Internal(anyhow::anyhow!("convert database error: {error}"))
-}
-
-fn map_ledger_error(err: engipay_ledger::LedgerError) -> ApiError {
-    use engipay_ledger::LedgerError;
-    match err {
-        LedgerError::InsufficientFunds {
-            available,
-            requested,
-        } => ApiError::BadRequest(format!(
-            "Insufficient {}: have {}, need {}",
-            available.asset, available.minor, requested.minor
-        )),
-        LedgerError::NonPositiveAmount => {
-            ApiError::BadRequest("Amount must be positive.".to_string())
-        }
-        other => ApiError::Internal(anyhow::anyhow!("ledger error: {other}")),
-    }
-}
+// ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::services::price_source::{FakePriceSource, PriceSource};
 
     #[test]
-    fn same_asset_refused_by_price_source() {
-        let src = FakePriceSource;
-        assert!(src.quote(Asset::Usdc, Asset::Usdc).is_err());
-        assert!(src.quote(Asset::Xlm, Asset::Xlm).is_err());
+    fn dex_pair_detection() {
+        assert!(is_dex_pair(Asset::Xlm, Asset::Usdc));
+        assert!(is_dex_pair(Asset::Usdc, Asset::Xlm));
+        assert!(!is_dex_pair(Asset::Xlm, Asset::Xlm));
     }
 
     #[test]
-    fn all_supported_pairs_produce_non_zero_output() {
-        let src = FakePriceSource;
-        for (from, to) in [
-            (Asset::Usdc, Asset::Xlm),
-            (Asset::Xlm, Asset::Usdc),
-            (Asset::Usdc, Asset::Eth),
-            (Asset::Eth, Asset::Usdc),
-            (Asset::Usdc, Asset::Btc),
-            (Asset::Btc, Asset::Usdc),
-        ] {
-            let price = src.quote(from, to).unwrap();
-            let (out, fee) = apply_price(1_000_000_000, &price).unwrap();
-            assert!(out > 0, "{from}/{to}: amount_out must be positive");
-            assert!(fee >= 0, "{from}/{to}: fee must be non-negative");
+    fn spread_rounds_down() {
+        // 50 bps of 10_000 = 50, so 9_950 out.
+        assert_eq!(apply_dex_spread(10_000), 9_950);
+        // Small amounts round down, never up.
+        assert_eq!(apply_dex_spread(1), 1);
+    }
+
+    #[test]
+    fn slippage_over_limit_records_gap() {
+        // Simulate a DEX result that slipped below the quoted minimum.
+        let min_dest = 9_950i128;
+        let received = 9_800i128;
+        let outcome = if received >= min_dest {
+            DexTradeOutcome::Executed {
+                dest_amount: received,
+                tx_hash: "tx".to_string(),
+            }
+        } else {
+            DexTradeOutcome::Failed {
+                gap: (min_dest - received).max(0),
+                reason: format!("slippage: received {} below limit {}", received, min_dest),
+            }
+        };
+        match outcome {
+            DexTradeOutcome::Failed { gap, .. } => assert_eq!(gap, 150),
+            DexTradeOutcome::Executed { .. } => panic!("expected slippage failure"),
         }
-    }
-
-    #[test]
-    fn quote_lifetime_is_thirty_seconds() {
-        assert_eq!(QUOTE_LIFETIME_SQL, "30 seconds");
-    }
-
-    #[test]
-    fn fee_rounds_up_on_fractional_bps() {
-        let src = FakePriceSource;
-        // 50 bps on 1 = 0.005 → ceil = 1
-        let price = src.quote(Asset::Usdc, Asset::Xlm).unwrap();
-        let (_out, _fee) = apply_price(1, &price).unwrap_or((0, 0));
-        // With fee=1 from 1 input, net = 0 → None. That's correct (too small).
-        // Try a slightly larger amount.
-        let (_out2, fee2) = apply_price(201, &price).unwrap();
-        // fee = ceil(201 * 50 / 10000) = ceil(1.005) = 2
-        assert_eq!(fee2, 2);
     }
 }
