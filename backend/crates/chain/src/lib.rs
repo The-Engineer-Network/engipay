@@ -60,6 +60,27 @@ pub struct ObservedDeposit {
     pub confirmations: u32,
 }
 
+/// A successful payment into custody of an asset EngiPay does not credit.
+///
+/// These payments are recorded and refunded (or flagged for an operator);
+/// they are never credited to a user balance. Amounts are stroops, Stellar's
+/// 7-decimal minor units, kept as an exact integer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsupportedIncomingPayment {
+    /// Unique reference, e.g. `stellar:<tx hash>:<paging token>`.
+    pub reference: String,
+    /// The paying account, `G...`; empty when Horizon did not report one.
+    pub sender: String,
+    /// Raw asset code as Horizon reported it.
+    pub asset_code: String,
+    /// Raw issuing account for the asset.
+    pub asset_issuer: String,
+    /// Exact amount received, in stroops; zero when unparseable.
+    pub amount_stroops: i64,
+    /// Whether the asset borrowed the USDC name from a foreign issuer.
+    pub counterfeit_usdc: bool,
+}
+
 /// A ledger or block event emitted by [`ChainClient::stream_events`].
 ///
 /// Each event carries all the deposits seen in a single poll so consumers can

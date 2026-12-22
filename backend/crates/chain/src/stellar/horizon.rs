@@ -257,6 +257,12 @@ pub enum Skipped {
         issuer: String,
         /// `true` when `code == "USDC"` but the issuer is not Circle's.
         counterfeit_usdc: bool,
+        /// The paying account, so the asset can be returned to the sender.
+        sender: Option<String>,
+        /// The exact amount received, in stroops, when Horizon reported one.
+        amount_stroops: Option<i64>,
+        /// The unique reference for this payment, matching the deposit format.
+        reference: String,
     },
     Malformed(&'static str),
 }
@@ -332,6 +338,12 @@ pub fn deposit_from_record_with_eurc(
                     code,
                     issuer,
                     counterfeit_usdc,
+                    sender: record.from.clone(),
+                    amount_stroops: record.amount.as_deref().and_then(parse_stroops),
+                    reference: format!(
+                        "stellar:{}:{}",
+                        record.transaction_hash, record.paging_token
+                    ),
                 });
             }
         }
@@ -707,10 +719,16 @@ mod tests {
                 code,
                 issuer,
                 counterfeit_usdc,
+                sender: sender_account,
+                amount_stroops,
+                reference,
             }) => {
                 assert_eq!(code, "USDC");
                 assert_eq!(issuer, fake_issuer);
                 assert!(counterfeit_usdc);
+                assert_eq!(sender_account.as_deref(), Some(sender().as_str()));
+                assert_eq!(amount_stroops, Some(255_000_000));
+                assert_eq!(reference, "stellar:a1b2c3:4294967297");
             }
             other => panic!("expected UnsupportedAsset, got {other:?}"),
         }
@@ -844,6 +862,9 @@ mod tests {
             code: "FAKE".to_owned(),
             issuer: "GXXXX".to_owned(),
             counterfeit_usdc: false,
+            sender: None,
+            amount_stroops: None,
+            reference: "stellar:unsupported:1".to_owned(),
         };
         assert!(unsupported.is_security_sensitive());
 

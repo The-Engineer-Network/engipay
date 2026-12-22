@@ -23,7 +23,10 @@ use engipay_chain::routes::estimate_fee::FeeQuotes;
 use engipay_chain::routes::router_with_state;
 use engipay_chain::stellar::cursor::{CursorStore, STELLAR_CHAIN_KEY, cursor_to_ledger};
 use engipay_chain::stellar::horizon::cursor_for_ledger;
-use engipay_chain::stellar::payment::{LocalTestnetSigner, PaymentRequest, StellarSigner};
+use engipay_chain::stellar::payment::{
+    CustodySigner, LocalTestnetSigner, PaymentRequest, StellarSigner,
+};
+use engipay_chain::stellar::watcher::UnsupportedDepositRefunder;
 use engipay_chain::stellar::soroban::{
     DEFAULT_SOROBAN_POLL, SOROBAN_CHAIN_KEY, watch_soroban_transfers,
 };
@@ -265,6 +268,34 @@ async fn watch() -> anyhow::Result<()> {
     let creditor: Option<Arc<DepositCreditor>> = pool
         .as_ref()
         .map(|p| Arc::new(DepositCreditor::new(p.clone())));
+
+    // Refunder for unsupported incoming assets (fake USDC, unknown tokens):
+    // records each one in `unsupported_deposits`, returns it to the sender
+    // when they hold a trustline and the amount clears the dust threshold,
+    // and otherwise flags the row for an operator. Nothing here ever credits
+    // a user balance.
+    let unsupported_refunder: Option<Arc<UnsupportedDepositRefunder>> = pool.as_ref().map(|p| {
+        let signer = env::var("STELLAR_TESTNET_SECRET").ok().and_then(|secret| {
+            let custody = stellar.config().custody_account.clone();
+            LocalTestnetSigner::from_secret(secret.trim(), stellar.config().network)
+                .ok()
+                .and_then(|local| match CustodySigner::new(local, &custody) {
+                    Ok(bound) => Some(Arc::new(bound) as Arc<dyn StellarSigner>),
+                    Err(error) => {
+                        warn!(
+                            %error,
+                            "STELLAR_TESTNET_SECRET does not control the custody account; unsupported deposits will be flagged instead of refunded"
+                        );
+                        None
+                    }
+                })
+        });
+        Arc::new(UnsupportedDepositRefunder::new(
+            stellar.clone(),
+            signer,
+            p.clone(),
+        ))
+    });
 
     let poll = Duration::from_secs(
         env::var("STELLAR_POLL_SECONDS")
@@ -618,6 +649,31 @@ async fn watch() -> anyhow::Result<()> {
                         address   = %deposit.address,
                         "stellar deposit creditable (no database configured ΓÇö not credited)"
                     );
+                }
+            }
+        }
+
+        // Unsupported incoming payments (fake USDC, other tokens) are recorded
+        // and refunded; they are never credited to a user balance.
+        if let Some(refunder) = &unsupported_refunder {
+            match stellar.unsupported_payments_since(next_ledger).await {
+                Ok(unsupported) => {
+                    for payment in unsupported {
+                        if seen.contains(&payment.reference) {
+                            continue;
+                        }
+                        seen.insert(payment.reference.clone());
+                        seen_order.push_back(payment.reference.clone());
+                        while seen_order.len() > SEEN_CAPACITY {
+                            if let Some(oldest) = seen_order.pop_front() {
+                                seen.remove(&oldest);
+                            }
+                        }
+                        refunder.handle(payment).await;
+                    }
+                }
+                Err(error) => {
+                    warn!(%error, "could not read unsupported stellar payments; retrying");
                 }
             }
         }

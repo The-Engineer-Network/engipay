@@ -23,8 +23,8 @@ use tracing::{error, warn};
 
 use self::horizon::{Account, Page, PaymentRecord, Root, Submitted, TransactionCache};
 pub use self::network::StellarNetwork;
-use self::payment::{PaymentRequest, StellarSigner};
-use crate::{ChainClient, ChainError, EventStream, ObservedDeposit};
+use self::payment::{PaymentRequest, RefundRequest, StellarSigner};
+use crate::{ChainClient, ChainError, EventStream, ObservedDeposit, UnsupportedIncomingPayment};
 
 /// Records per Horizon page, the maximum it allows.
 const PAGE_LIMIT: usize = 200;
@@ -321,6 +321,139 @@ impl StellarClient {
         request: &PaymentRequest,
     ) -> Result<String, ChainError> {
         let prepared = self.prepare_payment(signer, request).await?;
+        self.submit_prepared(&prepared).await
+    }
+
+    /// Whether `account` currently holds a trustline for the raw asset.
+    ///
+    /// A refund payment of an issued asset only lands when the destination
+    /// holds a trustline for that exact code and issuer, so this is checked
+    /// before a refund is attempted.
+    pub async fn has_trustline(
+        &self,
+        account: &str,
+        asset_code: &str,
+        asset_issuer: &str,
+    ) -> Result<bool, ChainError> {
+        let account: Account = self.get(&format!("/accounts/{account}")).await?;
+        Ok(account.balances.iter().any(|balance| {
+            balance.asset_code.as_deref() == Some(asset_code)
+                && balance.asset_issuer.as_deref() == Some(asset_issuer)
+        }))
+    }
+
+    /// Unsupported incoming payments from ledger `height` onwards.
+    ///
+    /// These are successful payments into the custody account of assets
+    /// EngiPay does not credit (a USDC from any issuer other than Circle's,
+    /// EURC while the feature flag is off, or any other token). They are
+    /// never returned by [`deposits_since`](Self::deposits_since), so they
+    /// can never reach a user balance; callers record and refund them instead.
+    pub async fn unsupported_payments_since(
+        &self,
+        height: u64,
+    ) -> Result<Vec<UnsupportedIncomingPayment>, ChainError> {
+        let latest = self.latest_height().await?;
+        let mut cursor = horizon::cursor_for_ledger(height)
+            .ok_or_else(|| ChainError::Unavailable("ledger height out of range".to_owned()))?
+            .to_string();
+        let mut unsupported = Vec::new();
+
+        for _ in 0..MAX_PAGES {
+            let page: Page<PaymentRecord> = self
+                .get(&format!(
+                    "/accounts/{}/payments?join=transactions&order=asc&limit={PAGE_LIMIT}&cursor={cursor}",
+                    self.config.custody_account
+                ))
+                .await?;
+            let records = page.embedded.records;
+            let full_page = records.len() == PAGE_LIMIT;
+
+            for record in &records {
+                let mut record_with_tx = record.clone();
+                if record_with_tx.transaction.is_none() {
+                    match self.fetch_transaction(&record.transaction_hash).await {
+                        Ok(tx) => record_with_tx.transaction = Some(tx),
+                        Err(error) => {
+                            warn!(
+                                transaction = %record.transaction_hash,
+                                operation = %record.paging_token,
+                                ?error,
+                                "could not fetch transaction details"
+                            );
+                        }
+                    }
+                }
+
+                if let Err(horizon::Skipped::UnsupportedAsset {
+                    code,
+                    issuer,
+                    counterfeit_usdc,
+                    sender,
+                    amount_stroops,
+                    reference,
+                }) = horizon::deposit_from_record_with_eurc(
+                    &record_with_tx,
+                    &self.config.custody_account,
+                    self.config.network,
+                    latest,
+                    self.config.eurc_enabled,
+                ) {
+                    unsupported.push(UnsupportedIncomingPayment {
+                        reference,
+                        sender: sender.unwrap_or_default(),
+                        asset_code: code,
+                        asset_issuer: issuer,
+                        amount_stroops: amount_stroops.unwrap_or(0),
+                        counterfeit_usdc,
+                    });
+                }
+            }
+
+            if let Ok(mut cache) = self.transaction_cache.lock() {
+                cache.evict_expired();
+            }
+
+            match records.last() {
+                Some(last) if full_page => cursor.clone_from(&last.paging_token),
+                _ => break,
+            }
+        }
+
+        Ok(unsupported)
+    }
+
+    /// Builds, signs and submits a refund of an unsupported incoming asset.
+    ///
+    /// The transaction pays the received asset itself back to the sender from
+    /// the signer's account, so it is signed by the custody key. Errors carry
+    /// the same meaning as [`send_payment`](Self::send_payment).
+    pub async fn send_refund(
+        &self,
+        signer: &dyn StellarSigner,
+        request: &RefundRequest,
+    ) -> Result<String, ChainError> {
+        let source = signer.account();
+        let (sequence, fee) = tokio::join!(self.sequence(&source), self.recommended_fee());
+        let sequence = sequence?;
+        let valid_until = SystemTime::now()
+            .checked_add(PAYMENT_VALIDITY)
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|elapsed| elapsed.as_secs())
+            .ok_or_else(|| ChainError::Config("system clock is before 1970".to_owned()))?;
+
+        let transaction =
+            payment::build_refund_payment(&signer.public_key(), sequence, request, valid_until, fee)
+                .map_err(|error| ChainError::Rejected(error.to_string()))?;
+        let (envelope, hash) = payment::sign(transaction, signer, self.config.network)
+            .map_err(|error| ChainError::Rejected(error.to_string()))?;
+        let envelope_xdr = payment::envelope_base64(&envelope)
+            .map_err(|error| ChainError::Rejected(error.to_string()))?;
+
+        let prepared = PreparedPayment {
+            hash: hex_lower(&hash),
+            envelope_xdr,
+        };
         self.submit_prepared(&prepared).await
     }
 
@@ -1200,5 +1333,117 @@ mod tests {
         let hash = v1.tx.hash(StellarNetwork::Testnet.network_id()).unwrap();
         assert_eq!(prepared.hash, hex_lower(&hash));
         assert_eq!(prepared.hash.len(), 64);
+    }
+
+    /// A fake USDC payment into custody is reported as unsupported with its
+    /// sender, asset and amount, and is never returned as a creditable
+    /// deposit. The XLM payment on the same page is credited as usual.
+    #[tokio::test]
+    async fn fake_usdc_is_recorded_as_unsupported_and_never_credited() {
+        let server = MockServer::start().await;
+        let custody = account(1);
+        let sender = account(2);
+        let fake_issuer = account(3);
+        let muxed = engipay_core::stellar::muxed_deposit_address(&custody, 5).unwrap();
+
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "history_latest_ledger": 50 })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/accounts/{custody}/payments")))
+            .and(query_param("join", "transactions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "_embedded": { "records": [
+                    {
+                        "paging_token": "206158434305",
+                        "type": "payment",
+                        "transaction_hash": "goodxlm",
+                        "transaction_successful": true,
+                        "from": sender,
+                        "to": custody,
+                        "to_muxed": muxed,
+                        "asset_type": "native",
+                        "amount": "4.0000000",
+                        "transaction": { "ledger": 48, "successful": true }
+                    },
+                    {
+                        "paging_token": "206158434306",
+                        "type": "payment",
+                        "transaction_hash": "fakeusdc",
+                        "transaction_successful": true,
+                        "from": sender,
+                        "to": custody,
+                        "asset_type": "credit_alphanum4",
+                        "asset_code": "USDC",
+                        "asset_issuer": fake_issuer,
+                        "amount": "4.0000000",
+                        "transaction": { "ledger": 48, "successful": true }
+                    }
+                ]}
+            })))
+            .mount(&server)
+            .await;
+
+        let client = client(&server).await;
+
+        let deposits = client.deposits_since(48).await.unwrap();
+        assert_eq!(deposits.len(), 1, "only the XLM payment is creditable");
+        assert_eq!(deposits[0].money, Money::from_minor(Asset::Xlm, 40_000_000));
+
+        let unsupported = client.unsupported_payments_since(48).await.unwrap();
+        assert_eq!(
+            unsupported.len(),
+            1,
+            "the fake USDC payment must be recorded exactly once"
+        );
+        assert_eq!(unsupported[0].reference, "stellar:fakeusdc:206158434306");
+        assert_eq!(unsupported[0].sender, sender);
+        assert_eq!(unsupported[0].asset_code, "USDC");
+        assert_eq!(unsupported[0].asset_issuer, fake_issuer);
+        assert_eq!(unsupported[0].amount_stroops, 40_000_000);
+        assert!(unsupported[0].counterfeit_usdc);
+    }
+
+    #[tokio::test]
+    async fn trustlines_are_detected_from_the_sender_balances() {
+        let server = MockServer::start().await;
+        let sender = account(2);
+        let issuer = account(3);
+
+        Mock::given(method("GET"))
+            .and(path(format!("/accounts/{sender}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sequence": "41",
+                "balances": [
+                    { "balance": "1.0000000", "asset_type": "native" },
+                    {
+                        "balance": "0.0000000",
+                        "asset_type": "credit_alphanum4",
+                        "asset_code": "USDC",
+                        "asset_issuer": issuer
+                    }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let client = client(&server).await;
+        assert!(client
+            .has_trustline(&sender, "USDC", &issuer)
+            .await
+            .unwrap());
+        assert!(!client
+            .has_trustline(&sender, "USDC", &account(9))
+            .await
+            .unwrap());
+        assert!(!client
+            .has_trustline(&sender, "EURC", &issuer)
+            .await
+            .unwrap());
     }
 }

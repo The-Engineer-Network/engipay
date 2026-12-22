@@ -7,11 +7,11 @@
 use engipay_core::stellar::{StellarAddress, StellarAddressError, parse_address};
 use engipay_core::{Asset, Chain, Money};
 use stellar_xdr::{
-    AccountId, AlphaNum4, AssetCode4, ClaimPredicate, Claimant, ClaimantV0,
-    CreateClaimableBalanceOp, DecoratedSignature, Limits, Memo, MuxedAccount, MuxedAccountMed25519,
-    Operation, OperationBody, PaymentOp, Preconditions, PublicKey, SequenceNumber, Signature,
-    SignatureHint, StringM, TimeBounds, TimePoint, Transaction, TransactionEnvelope,
-    TransactionExt, TransactionV1Envelope, Uint256, WriteXdr,
+    AccountId, AlphaNum12, AlphaNum4, AssetCode12, AssetCode4, ClaimPredicate, Claimant,
+    ClaimantV0, CreateClaimableBalanceOp, DecoratedSignature, Limits, Memo, MuxedAccount,
+    MuxedAccountMed25519, Operation, OperationBody, PaymentOp, Preconditions, PublicKey,
+    SequenceNumber, Signature, SignatureHint, StringM, TimeBounds, TimePoint, Transaction,
+    TransactionEnvelope, TransactionExt, TransactionV1Envelope, Uint256, WriteXdr,
 };
 use zeroize::Zeroizing;
 
@@ -36,6 +36,8 @@ pub enum PaymentError {
     Destination(#[from] StellarAddressError),
     #[error("{0} cannot be sent on Stellar")]
     UnsupportedAsset(Asset),
+    #[error("refund asset code: {0}")]
+    RefundAssetCode(String),
     #[error("amount: {0}")]
     Amount(String),
     #[error("could not encode the transaction: {0}")]
@@ -72,6 +74,113 @@ pub struct PaymentRequest {
     /// If true, create a claimable balance instead of a direct payment.
     /// Use this when the destination might not have a trustline for the asset.
     pub use_claimable_balance: bool,
+}
+
+/// An unsupported incoming asset being returned to its sender.
+///
+/// The asset is identified by its raw on-chain code and issuer rather than an
+/// [`Asset`], because by definition it is not one EngiPay supports: refunds pay
+/// back exactly the token that arrived, never a supported substitute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefundRequest {
+    /// The sender's `G...` account the payment came from.
+    pub destination: String,
+    /// Raw asset code as Horizon reported it (up to 12 ASCII characters).
+    pub asset_code: String,
+    /// Raw issuing account for the asset.
+    pub asset_issuer: String,
+    /// Amount to return, in stroops (Stellar's 7-decimal minor units).
+    pub amount_stroops: i64,
+}
+
+/// Builds an unsigned transaction that returns an unsupported asset.
+///
+/// The operation is always a direct `Payment` of the received asset back to
+/// the sender; the amount is the exact number of stroops that arrived, so a
+/// refund never mints or burns units. The memo tells the sender why the funds
+/// came back.
+pub fn build_refund_payment(
+    source: &[u8; 32],
+    sequence: i64,
+    request: &RefundRequest,
+    valid_until: u64,
+    fee_per_op: u32,
+) -> Result<Transaction, PaymentError> {
+    let asset = raw_asset_xdr(&request.asset_code, &request.asset_issuer)?;
+
+    if request.amount_stroops <= 0 {
+        return Err(PaymentError::Amount("must be greater than zero".to_owned()));
+    }
+
+    let next_sequence = sequence
+        .checked_add(1)
+        .ok_or(PaymentError::Amount("sequence number overflow".to_owned()))?;
+    let memo = memo_xdr(Some(&StellarMemo::Text("engipay refund".to_owned())))?;
+
+    let muxed_dest = match parse_address(&request.destination)? {
+        StellarAddress::Account(account) => MuxedAccount::Ed25519(Uint256(raw_key(&account)?)),
+        StellarAddress::Muxed { base, id } => MuxedAccount::MuxedEd25519(MuxedAccountMed25519 {
+            id,
+            ed25519: Uint256(raw_key(&base)?),
+        }),
+    };
+    let operation = Operation {
+        source_account: None,
+        body: OperationBody::Payment(PaymentOp {
+            destination: muxed_dest,
+            asset,
+            amount: request.amount_stroops,
+        }),
+    };
+
+    Ok(Transaction {
+        source_account: MuxedAccount::Ed25519(Uint256(*source)),
+        fee: fee_per_op,
+        seq_num: SequenceNumber(next_sequence),
+        cond: Preconditions::Time(TimeBounds {
+            min_time: TimePoint(0),
+            max_time: TimePoint(valid_until),
+        }),
+        memo,
+        operations: vec![operation]
+            .try_into()
+            .map_err(|_| PaymentError::Encoding("too many operations".to_owned()))?,
+        ext: TransactionExt::V0,
+    })
+}
+
+/// Encodes a raw asset code/issuer pair as XDR.
+///
+/// Codes of up to four characters become `AlphaNum4` (padded with NUL bytes),
+/// five to twelve become `AlphaNum12`. Anything else, or any byte outside
+/// uppercase alphanumerics, is refused: it could not have arrived from a real
+/// Horizon payment record.
+fn raw_asset_xdr(code: &str, issuer: &str) -> Result<stellar_xdr::Asset, PaymentError> {
+    let bytes = code.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 12
+        || !bytes
+            .iter()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+    {
+        return Err(PaymentError::RefundAssetCode(code.to_owned()));
+    }
+    let issuer_account = AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(raw_key(issuer)?)));
+    if bytes.len() <= 4 {
+        let mut padded = [0u8; 4];
+        padded[..bytes.len()].copy_from_slice(bytes);
+        Ok(stellar_xdr::Asset::CreditAlphanum4(AlphaNum4 {
+            asset_code: AssetCode4(padded),
+            issuer: issuer_account,
+        }))
+    } else {
+        let mut padded = [0u8; 12];
+        padded[..bytes.len()].copy_from_slice(bytes);
+        Ok(stellar_xdr::Asset::CreditAlphanum12(AlphaNum12 {
+            asset_code: AssetCode12(padded),
+            issuer: issuer_account,
+        }))
+    }
 }
 
 /// Anything that can sign for a Stellar account: a local key in development,
@@ -1081,5 +1190,108 @@ mod tests {
             panic!("expected Payment operation, not CreateClaimableBalance");
         };
         assert_eq!(payment.amount, 10_000_000);
+    }
+
+    // -- Unsupported-asset refund tests ----------------------------------------
+
+    fn refund(destination: String, code: &str, issuer: &str, stroops: i64) -> RefundRequest {
+        RefundRequest {
+            destination,
+            asset_code: code.to_owned(),
+            asset_issuer: issuer.to_owned(),
+            amount_stroops: stroops,
+        }
+    }
+
+    #[test]
+    fn refund_pays_the_received_asset_back_to_the_sender() {
+        let issuer = account(3);
+        let tx = build_refund_payment(
+            &signer().public_key(),
+            9,
+            &refund(account(2), "USDC", &issuer, 40_000_000),
+            1_800_000_000,
+            BASE_FEE,
+        )
+        .unwrap();
+        assert_eq!(tx.seq_num, SequenceNumber(10));
+        let OperationBody::Payment(payment) = &tx.operations[0].body else {
+            panic!("a refund must be a Payment operation");
+        };
+        assert_eq!(payment.amount, 40_000_000);
+        assert_eq!(
+            payment.destination,
+            MuxedAccount::Ed25519(Uint256([2; 32]))
+        );
+        let stellar_xdr::Asset::CreditAlphanum4(alpha) = &payment.asset else {
+            panic!("expected an alphanum4 asset");
+        };
+        assert_eq!(alpha.asset_code, AssetCode4(*b"USDC"));
+        assert_eq!(
+            alpha.issuer,
+            AccountId(PublicKey::PublicKeyTypeEd25519(Uint256([3; 32])))
+        );
+        let Memo::Text(text) = tx.memo else {
+            panic!("expected the refund memo");
+        };
+        assert_eq!(text.as_slice(), b"engipay refund");
+    }
+
+    #[test]
+    fn refund_handles_long_asset_codes_as_alphanum12() {
+        let issuer = account(4);
+        let tx = build_refund_payment(
+            &signer().public_key(),
+            1,
+            &refund(account(2), "LONGTOKEN", &issuer, 1_000_000),
+            1_800_000_000,
+            BASE_FEE,
+        )
+        .unwrap();
+        let OperationBody::Payment(payment) = &tx.operations[0].body else {
+            panic!("not a payment");
+        };
+        let stellar_xdr::Asset::CreditAlphanum12(alpha) = &payment.asset else {
+            panic!("expected an alphanum12 asset");
+        };
+        let mut padded = [0u8; 12];
+        padded[..9].copy_from_slice(b"LONGTOKEN");
+        assert_eq!(alpha.asset_code, AssetCode12(padded));
+    }
+
+    #[test]
+    fn refund_refuses_zero_amounts_and_bad_asset_codes() {
+        let issuer = account(3);
+        let zero = build_refund_payment(
+            &signer().public_key(),
+            1,
+            &refund(account(2), "USDC", &issuer, 0),
+            1_800_000_000,
+            BASE_FEE,
+        );
+        assert!(matches!(zero, Err(PaymentError::Amount(_))));
+
+        for bad in ["", "toolongassetcode", "usdc", "US C"] {
+            let refused = build_refund_payment(
+                &signer().public_key(),
+                1,
+                &refund(account(2), bad, &issuer, 1_000_000),
+                1_800_000_000,
+                BASE_FEE,
+            );
+            assert!(
+                matches!(refused, Err(PaymentError::RefundAssetCode(_))),
+                "{bad:?}"
+            );
+        }
+
+        let bad_issuer = build_refund_payment(
+            &signer().public_key(),
+            1,
+            &refund(account(2), "USDC", "not-a-key", 1_000_000),
+            1_800_000_000,
+            BASE_FEE,
+        );
+        assert!(matches!(bad_issuer, Err(PaymentError::Destination(_))));
     }
 }
