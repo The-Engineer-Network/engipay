@@ -18,6 +18,41 @@ pub fn set_hot_wallet_balance(chain: &str, asset: &str, balance: i128) {
     }
 }
 
+// ── Worker health metrics ─────────────────────────────────────────────────────
+
+/// Per-loop health snapshot: last successful tick (unix seconds) and current lag.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoopHealth {
+    /// Unix timestamp (seconds) of the last successful tick, or 0 if never ticked.
+    pub last_tick_secs: u64,
+    /// Current lag (ledger/block height behind tip) reported by the loop.
+    pub lag: u64,
+}
+
+static LOOP_HEALTH: LazyLock<Mutex<BTreeMap<String, LoopHealth>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// Records a successful tick for `loop_name` at `last_tick_secs` with `lag`.
+pub fn record_loop_tick(loop_name: &str, last_tick_secs: u64, lag: u64) {
+    if let Ok(mut health) = LOOP_HEALTH.lock() {
+        health.insert(
+            loop_name.to_owned(),
+            LoopHealth {
+                last_tick_secs,
+                lag,
+            },
+        );
+    }
+}
+
+/// Returns a snapshot of all recorded loop health entries.
+pub fn loop_health_snapshot() -> BTreeMap<String, LoopHealth> {
+    LOOP_HEALTH
+        .lock()
+        .map(|health| health.clone())
+        .unwrap_or_default()
+}
+
 // ── HTTP request metrics ──────────────────────────────────────────────────────
 
 pub static REQUESTS_ESTIMATE_FEE: AtomicU64 = AtomicU64::new(0);
@@ -127,6 +162,26 @@ pub fn render() -> String {
         ],
     );
 
+    if let Ok(health) = LOOP_HEALTH.lock() {
+        out.push_str("# HELP chain_worker_last_tick_seconds Unix timestamp of the last successful tick for each chain worker loop.\n");
+        out.push_str("# TYPE chain_worker_last_tick_seconds gauge\n");
+        for (loop_name, entry) in health.iter() {
+            out.push_str(&format!(
+                "chain_worker_last_tick_seconds{{loop=\"{loop_name}\"}} {}\n",
+                entry.last_tick_secs
+            ));
+        }
+
+        out.push_str("# HELP chain_worker_lag Current lag (ledger/block height behind tip) for each chain worker loop.\n");
+        out.push_str("# TYPE chain_worker_lag gauge\n");
+        for (loop_name, entry) in health.iter() {
+            out.push_str(&format!(
+                "chain_worker_lag{{loop=\"{loop_name}\"}} {}\n",
+                entry.lag
+            ));
+        }
+    }
+
     if let Ok(balances) = HOT_WALLET_BALANCES.lock() {
         out.push_str("# HELP chain_hot_wallet_balance_minor Current hot-wallet balance in the asset's smallest unit.\n");
         out.push_str("# TYPE chain_hot_wallet_balance_minor gauge\n");
@@ -192,5 +247,13 @@ mod tests {
 
         // Restore to avoid interfering with other tests.
         DEPOSITS_CREDITED.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn loop_health_is_rendered() {
+        record_loop_tick("test_loop", 1_700_000_000, 42);
+        let output = render();
+        assert!(output.contains("chain_worker_last_tick_seconds{loop=\"test_loop\"} 1700000000"));
+        assert!(output.contains("chain_worker_lag{loop=\"test_loop\"} 42"));
     }
 }
