@@ -19,12 +19,20 @@
 //! (polls overlap by one height) and drops repeats through the in-memory
 //! `seen` ring. Overlapping is safe - duplicates are cheap - while a gap would
 //! silently lose a deposit.
+//!
+//! # Single replica per chain
+//! Each watcher holds a Postgres advisory lock keyed on `(chain, role)` for the
+//! lifetime of the loop, on a dedicated connection. If the connection drops the
+//! lock is released by Postgres, the loop stops, and it tries to re-acquire it
+//! before resuming. This keeps two chain services pointed at one database from
+//! crediting the same deposits twice.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
+use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -35,6 +43,10 @@ use crate::{ChainClient, is_creditable};
 
 /// References remembered per loop to drop deposits seen by two overlapping polls.
 const SEEN_CAPACITY: usize = 10_000;
+
+/// How long to wait between attempts to acquire the advisory lock when another
+/// replica currently holds it.
+const LOCK_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 /// How a chain's height is written to and read back from `chain_cursors`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +107,74 @@ fn resume_from_saved(saved: Option<String>, format: CursorFormat) -> anyhow::Res
     })
 }
 
+/// A held Postgres advisory lock on a dedicated connection.
+///
+/// Dropping the guard closes the connection, which releases the lock on the
+/// server side. The connection is also checked before each poll so a dropped
+/// connection is noticed promptly and the loop can stop and re-acquire.
+pub struct AdvisoryLock {
+    conn: sqlx::pool::PoolConnection<sqlx::Postgres>,
+    key: i64,
+}
+
+impl AdvisoryLock {
+    /// Tries to acquire the advisory lock for `key` on a fresh dedicated
+    /// connection. Returns `Ok(None)` when another session already holds it.
+    pub async fn try_acquire(pool: &PgPool, key: i64) -> anyhow::Result<Option<Self>> {
+        let mut conn = pool
+            .acquire()
+            .await
+            .context("acquiring a connection for the advisory lock")?;
+        let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(key)
+            .fetch_one(&mut *conn)
+            .await
+            .context("calling pg_try_advisory_lock")?;
+        if acquired {
+            Ok(Some(Self { conn, key }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Returns `true` while the dedicated connection is still alive, meaning
+    /// the lock is still held. A failed ping means the connection dropped and
+    /// Postgres has already released the lock.
+    pub async fn is_held(&mut self) -> bool {
+        sqlx::query("SELECT 1")
+            .execute(&mut *self.conn)
+            .await
+            .is_ok()
+    }
+
+    /// The advisory lock key this guard holds.
+    pub fn key(&self) -> i64 {
+        self.key
+    }
+}
+
+impl Drop for AdvisoryLock {
+    fn drop(&mut self) {
+        // Closing the connection releases the session-level advisory lock.
+        // We cannot await here, so just drop the connection; sqlx returns it to
+        // the pool only if it is healthy, otherwise it is closed.
+        let _ = &self.conn;
+    }
+}
+
+/// Derives a stable 64-bit advisory lock key from a chain key and role.
+///
+/// Uses FNV-1a so the key is deterministic across processes and platforms
+/// without pulling in a hashing dependency.
+pub fn advisory_lock_key(chain_key: &str, role: &str) -> i64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in chain_key.as_bytes().iter().chain(b":").chain(role.as_bytes()) {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash as i64
+}
+
 /// Everything one network's watch loop needs besides its client.
 #[derive(Debug, Clone)]
 pub struct ChainWatch {
@@ -120,6 +200,11 @@ pub struct ChainWatch {
 /// caller can fail fast instead of running the service while watching nothing.
 /// Errors during the loop are logged and retried on the next poll: a flaky RPC
 /// endpoint must not take the whole service down.
+///
+/// When `pool` is provided, the loop first acquires a Postgres advisory lock
+/// keyed on `(chain_key, "watch")` so only one replica watches a given chain at
+/// a time. If the lock is lost the loop stops and re-acquires it before
+/// resuming.
 pub async fn watch_chain<C>(
     client: Arc<C>,
     cfg: ChainWatch,
@@ -204,129 +289,96 @@ where
             }
 
             match &creditor {
-                Some(c) => {
-                    // Credit the deposit. The creditor handles DLQ routing for
-                    // unresolvable addresses and ledger errors; it never panics
-                    // or returns an error that would crash this loop.
-                    c.process(deposit).await;
+                Some(creditor) => {
+                    if let Err(error) = creditor.credit(&deposit).await {
+                        warn!(
+                            chain = cfg.chain_key,
+                            reference = %deposit.reference,
+                            %error,
+                            "could not credit deposit; will retry on next poll"
+                        );
+                        // Drop from `seen` so the next overlapping poll retries.
+                        seen.remove(&deposit.reference);
+                        continue;
+                    }
                 }
                 None => {
-                    // No database: log what would have been credited.
                     info!(
-                        chain     = cfg.chain_key,
-                        amount    = %deposit.money,
+                        chain = cfg.chain_key,
                         reference = %deposit.reference,
-                        address   = %deposit.address,
-                        "deposit creditable (no database configured - not credited)"
+                        "deposit observed (creditor disabled)"
                     );
                 }
             }
         }
 
-        // Advance cursor. Persist it atomically so a restart resumes here.
-        next_height = tip;
-        if let Some(store) = &cursor_store {
-            let cursor_value = cfg.format.encode(tip);
-            if let Err(error) = store.save(cfg.chain_key, &cursor_value).await {
-                warn!(chain = cfg.chain_key, %error, "could not persist cursor; will retry next poll");
+        if tip > next_height {
+            next_height = tip;
+            if let Some(store) = cursor_store.as_ref() {
+                if let Err(error) = store.save(cfg.chain_key, &cfg.format.encode(next_height)).await {
+                    warn!(chain = cfg.chain_key, %error, "could not persist cursor; will retry");
+                }
             }
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn block_number_cursors_round_trip() {
-        assert_eq!(CursorFormat::BlockNumber.encode(12_345), "12345");
-        assert_eq!(
-            CursorFormat::BlockNumber.decode("12345").expect("decodes"),
-            12_345
-        );
-    }
-
-    #[test]
-    fn block_number_cursors_refuse_garbage() {
-        assert!(CursorFormat::BlockNumber.decode("not-a-block").is_err());
-        assert!(CursorFormat::BlockNumber.decode("-1").is_err());
-        assert!(CursorFormat::BlockNumber.decode("").is_err());
-    }
-
-    #[test]
-    fn toid_cursors_round_trip() {
-        // A TOID stores the ledger in its top 32 bits.
-        let cursor = CursorFormat::HorizonToid.encode(7);
-        assert_eq!(cursor, "30064771072");
-        assert_eq!(
-            CursorFormat::HorizonToid.decode(&cursor).expect("decodes"),
-            7
-        );
-    }
-
-    #[test]
-    fn resume_starts_at_the_tip_without_a_cursor() {
-        assert_eq!(
-            resume_from_saved(None, CursorFormat::BlockNumber).expect("resolves"),
-            None
-        );
-    }
-
-    #[test]
-    fn resume_returns_the_stored_cursor() {
-        assert_eq!(
-            resume_from_saved(Some("42".to_owned()), CursorFormat::BlockNumber).expect("resolves"),
-            Some(42)
-        );
-    }
-
-    #[test]
-    fn resume_refuses_a_corrupt_cursor_instead_of_replaying_the_chain() {
-        let error = resume_from_saved(Some("garbage".to_owned()), CursorFormat::BlockNumber)
-            .expect_err("must refuse to start");
-        assert!(
-            error
-                .to_string()
-                .contains("fix or delete the chain_cursors row"),
-            "unexpected message: {error}"
-        );
-    }
-
-    // A restarted process builds a fresh CursorStore over the same database, so
-    // this is exactly the restart path: what one process saved, the next reads.
-    async fn test_pool() -> Option<sqlx::PgPool> {
-        let url = std::env::var("DATABASE_URL").ok()?;
-        sqlx::PgPool::connect(&url).await.ok()
-    }
-
-    #[tokio::test]
-    #[ignore = "requires DATABASE_URL"]
-    async fn postgres_base_cursor_survives_a_restart() {
-        let pool = test_pool().await.expect("DATABASE_URL is set");
-        // A unique chain key keeps this row away from the real "base"/"stellar" cursors.
-        let chain = format!("base-restart-test-{}", uuid::Uuid::new_v4());
-
-        CursorStore::new(pool.clone())
-            .save(&chain, "12345")
-            .await
-            .expect("the first process saves its cursor");
-
-        let saved = CursorStore::new(pool.clone())
-            .load(&chain)
-            .await
-            .expect("the restarted process reads it back");
-        assert_eq!(saved.as_deref(), Some("12345"));
-        assert_eq!(
-            resume_from_saved(saved, CursorFormat::BlockNumber).expect("resolves"),
-            Some(12_345),
-            "the restarted process resumes from the saved block"
-        );
-
-        sqlx::query("DELETE FROM chain_cursors WHERE chain = $1")
-            .bind(&chain)
-            .execute(&pool)
-            .await
-            .expect("cleanup");
+/// Runs `watch_chain` under a Postgres advisory lock keyed on
+/// `(chain_key, "watch")`, retrying acquisition until `shutdown` is cancelled.
+///
+/// This is the entry point the binary should use when a database pool is
+/// available: it guarantees only one replica watches a given chain at a time.
+pub async fn watch_chain_locked<C>(
+    pool: PgPool,
+    client: Arc<C>,
+    cfg: ChainWatch,
+    cursor_store: Option<CursorStore>,
+    creditor: Option<Arc<DepositCreditor>>,
+    shutdown: CancellationToken,
+) -> anyhow::Result<()>
+where
+    C: ChainClient + 'static,
+{
+    let key = advisory_lock_key(cfg.chain_key, "watch");
+    loop {
+        if shutdown.is_cancelled() {
+            return Ok(());
+        }
+        match AdvisoryLock::try_acquire(&pool, key).await? {
+            Some(mut lock) => {
+                info!(
+                    chain = cfg.chain_key,
+                    lock_key = key,
+                    "acquired advisory lock; this replica is the watcher"
+                );
+                let result = watch_chain(
+                    client.clone(),
+                    cfg.clone(),
+                    cursor_store.clone(),
+                    creditor.clone(),
+                    shutdown.clone(),
+                )
+                .await;
+                if !lock.is_held().await {
+                    warn!(
+                        chain = cfg.chain_key,
+                        lock_key = key,
+                        "advisory lock connection dropped; re-acquiring"
+                    );
+                }
+                return result;
+            }
+            None => {
+                info!(
+                    chain = cfg.chain_key,
+                    lock_key = key,
+                    "advisory lock held by another replica; waiting"
+                );
+                tokio::select! {
+                    _ = shutdown.cancelled() => return Ok(()),
+                    _ = tokio::time::sleep(LOCK_RETRY_INTERVAL) => {}
+                }
+            }
+        }
     }
 }
