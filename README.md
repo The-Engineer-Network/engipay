@@ -164,3 +164,8 @@ Contributions are welcome, from typo fixes to Stellar and Base features. All pul
 ## License
 
 [Apache License 2.0](LICENSE).
+
+## Handsoff notes
+
+<!-- handsoff-issue-802 -->
+- #802: Restore Naira anchor functions used by NairaAnchorRamp
