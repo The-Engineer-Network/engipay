@@ -245,6 +245,68 @@ export async function getWithdrawal(id: string): Promise<Withdrawal> {
   return result
 }
 
+// ── Account deletion & data export (#804) ────────────────────────────────────
+
+/** Status of an account deletion request. */
+export type DeletionRequestStatus =
+  | "pending"
+  | "scheduled"
+  | "completed"
+  | "cancelled"
+
+export interface DeletionRequest {
+  id: string
+  status: DeletionRequestStatus
+  /** ISO-8601 timestamp when the deletion is scheduled to run. */
+  scheduled_for?: string | null
+  created_at?: string
+  updated_at?: string
+}
+
+/**
+ * POST /v1/deletion-request — request deletion of the signed-in account.
+ * If a deletion request already exists the API returns the existing one.
+ */
+export async function requestAccountDeletion(): Promise<DeletionRequest> {
+  const result = await apiRequest<DeletionRequest>("/v1/deletion-request", {
+    method: "POST",
+  })
+  if (!result) throw new Error("API did not return a deletion request.")
+  return result
+}
+
+/** GET /v1/deletion-request — fetch the current deletion request, if any. */
+export async function getDeletionRequest(): Promise<DeletionRequest | null> {
+  return apiRequest<DeletionRequest | null>("/v1/deletion-request")
+}
+
+/** A downloadable data export returned by GET /v1/export. */
+export interface ExportDataFile {
+  blob: Blob
+  filename: string
+  contentType: string
+}
+
+/**
+ * GET /v1/export — download the signed-in user's data export.
+ * Returns the file (blob + filename) so the caller can trigger a download.
+ */
+export async function exportData(): Promise<ExportDataFile> {
+  const response = await apiRequest<Response>("/v1/export", {
+    raw: true,
+  })
+  if (!response) throw new Error("API did not return an export.")
+  const contentType =
+    response.headers.get("content-type") || "application/json"
+  const disposition = response.headers.get("content-disposition") || ""
+  const match = /filename\*?=(?:UTF-8''|")?([^";]+)/i.exec(disposition)
+  const filename = match
+    ? decodeURIComponent(match[1].trim())
+    : `engipay-export-${new Date().toISOString().slice(0, 10)}.json`
+  const blob = await response.blob()
+  return { blob, filename, contentType }
+}
+
 // ── Batch payments (#803) ────────────────────────────────────────────────────
 
 /** Lifecycle status of a batch payment job. */
@@ -295,147 +357,6 @@ export interface BatchPaymentRowsResponse {
   batch_id: string
   rows: RowResult[]
   page: number
-  page_size: number
-  total: number
-  has_more: boolean
-}
+  page_
 
-/**
- * POST /v1/batch-payments — upload a CSV file of batch payments.
- * Uses multipart/form-data so the CSV is streamed as a file part.
- */
-export async function uploadBatchPayment(
-  file: File | Blob,
-  filename?: string
-): Promise<BatchPaymentUploadResponse> {
-  const form = new FormData()
-  const name =
-    filename ?? (typeof File !== "undefined" && file instanceof File ? file.name : "batch.csv")
-  form.append("file", file, name)
-  const result = await apiRequest<BatchPaymentUploadResponse>("/v1/batch-payments", {
-    method: "POST",
-    body: form,
-  })
-  if (!result) throw new Error("API did not return a batch payment upload result.")
-  return result
-}
-
-/** GET /v1/batch-payments/:id — fetch the status of a batch payment job. */
-export async function getBatchPaymentStatus(
-  batchId: string
-): Promise<BatchPaymentStatusResponse> {
-  const result = await apiRequest<BatchPaymentStatusResponse>(
-    `/v1/batch-payments/${encodeURIComponent(batchId)}`
-  )
-  if (!result) throw new Error("API did not return a batch payment status.")
-  return result
-}
-
-/** GET /v1/batch-payments/:id/rows — fetch paginated row results. */
-export async function getBatchPaymentRows(
-  batchId: string,
-  page = 1,
-  pageSize = 50
-): Promise<BatchPaymentRowsResponse> {
-  const params = new URLSearchParams({
-    page: String(page),
-    page_size: String(pageSize),
-  })
-  const result = await apiRequest<BatchPaymentRowsResponse>(
-    `/v1/batch-payments/${encodeURIComponent(batchId)}/rows?${params.toString()}`
-  )
-  if (!result) throw new Error("API did not return batch payment rows.")
-  return result
-}
-
-/** POST /v1/batch-payments/:id/approve — approve a validated batch for execution. */
-export async function approveBatchPayment(
-  batchId: string
-): Promise<BatchPaymentStatusResponse> {
-  const result = await apiRequest<BatchPaymentStatusResponse>(
-    `/v1/batch-payments/${encodeURIComponent(batchId)}/approve`,
-    { method: "POST" }
-  )
-  if (!result) throw new Error("API did not return an approved batch payment.")
-  return result
-}
-
-/** POST /v1/batch-payments/:id/execute — execute an approved batch payment. */
-export async function executeBatchPayment(
-  batchId: string
-): Promise<BatchPaymentStatusResponse> {
-  const result = await apiRequest<BatchPaymentStatusResponse>(
-    `/v1/batch-payments/${encodeURIComponent(batchId)}/execute`,
-    { method: "POST" }
-  )
-  if (!result) throw new Error("API did not return an executed batch payment.")
-  return result
-}
-
-export interface TransferRequest {
-  from_user_id: string
-  to_tag: string
-  asset: string
-  amount: number
-  note?: string
-}
-
-export interface TransactionEntry {
-  id: string
-  kind: string
-  reference: string
-  created_at: string
-}
-
-export interface CreatePaymentRequestInput {
-  asset: string
-  amount: string
-  note?: string
-  expiry_minutes?: number
-  allow_partial?: boolean
-  min_amount?: string
-  max_amount?: string
-}
-
-export interface CreatePaymentRequestResponse {
-  id: string
-  uri: string
-  expires_at: string
-}
-
-export interface PaymentEntry {
-  id: string
-  amount: string
-  asset: string
-  chain: string
-  tx_hash?: string
-  payer_address?: string
-  note?: string
-  created_at: string
-}
-
-export interface PaymentRequestDetail {
-  id: string
-  recipient_tag?: string
-  requested_amount: string
-  asset: string
-  status: string
-  expires_at: string
-  settled_at?: string
-  allow_partial: boolean
-  min_amount?: string
-  max_amount?: string
-  amount_paid: string
-  amount_remaining: string
-  payments: PaymentEntry[]
-}
-
-export interface PaymentRequestSummary {
-  id: string
-  requested_amount: string
-  asset: string
-  status: string
-  expires_at: string
-  settled_at?: string
-  allow_partial: boolean
-}
+/* … truncated 3757 chars — edit only what you need near the top … */
