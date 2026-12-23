@@ -245,6 +245,44 @@ export async function getWithdrawal(id: string): Promise<Withdrawal> {
   return result
 }
 
+// ── Receipt verification (#805) ──────────────────────────────────────────────
+
+/**
+ * A signed receipt blob as produced by `services/receipts.rs`.
+ * `payload` is the canonical JSON string that was signed; `signature` is the
+ * base64 signature over that payload; `key_id` identifies the signing key.
+ */
+export interface ReceiptBlob {
+  key_id: string
+  payload: string
+  signature: string
+}
+
+/** Result of verifying a receipt blob against the API's signing keys. */
+export interface ReceiptVerificationResult {
+  valid: boolean
+  key_id?: string
+  reason?: string
+}
+
+/**
+ * POST /v1/receipts/verify — verify a signed receipt blob.
+ * Returns the verification result; throws only on transport/API errors.
+ */
+export async function verifyReceipt(
+  blob: ReceiptBlob
+): Promise<ReceiptVerificationResult> {
+  const result = await apiPublicRequest<ReceiptVerificationResult>(
+    "/v1/receipts/verify",
+    {
+      method: "POST",
+      body: JSON.stringify(blob),
+    }
+  )
+  if (!result) throw new Error("API did not return a verification result.")
+  return result
+}
+
 // ── Account deletion & data export (#804) ────────────────────────────────────
 
 /** Status of an account deletion request. */
@@ -282,81 +320,4 @@ export async function getDeletionRequest(): Promise<DeletionRequest | null> {
 
 /** A downloadable data export returned by GET /v1/export. */
 export interface ExportDataFile {
-  blob: Blob
-  filename: string
-  contentType: string
-}
-
-/**
- * GET /v1/export — download the signed-in user's data export.
- * Returns the file (blob + filename) so the caller can trigger a download.
- */
-export async function exportData(): Promise<ExportDataFile> {
-  const response = await apiRequest<Response>("/v1/export", {
-    raw: true,
-  })
-  if (!response) throw new Error("API did not return an export.")
-  const contentType =
-    response.headers.get("content-type") || "application/json"
-  const disposition = response.headers.get("content-disposition") || ""
-  const match = /filename\*?=(?:UTF-8''|")?([^";]+)/i.exec(disposition)
-  const filename = match
-    ? decodeURIComponent(match[1].trim())
-    : `engipay-export-${new Date().toISOString().slice(0, 10)}.json`
-  const blob = await response.blob()
-  return { blob, filename, contentType }
-}
-
-// ── Batch payments (#803) ────────────────────────────────────────────────────
-
-/** Lifecycle status of a batch payment job. */
-export type BatchPaymentStatus =
-  | "pending"
-  | "uploaded"
-  | "validated"
-  | "approved"
-  | "processing"
-  | "completed"
-  | "failed"
-  | "cancelled"
-
-/** Per-row outcome returned by the batch payments API. */
-export interface RowResult {
-  row_number: number
-  recipient: string
-  amount: string
-  asset?: string
-  status: "pending" | "success" | "failed" | "skipped"
-  tx_hash?: string | null
-  error?: string | null
-}
-
-/** Summary returned when a batch CSV is uploaded. */
-export interface BatchPaymentUploadResponse {
-  batch_id: string
-  status: BatchPaymentStatus
-  total_rows: number
-  valid_rows: number
-  invalid_rows: number
-}
-
-/** Status payload for a batch payment job. */
-export interface BatchPaymentStatusResponse {
-  batch_id: string
-  status: BatchPaymentStatus
-  total_rows: number
-  processed_rows: number
-  success_rows: number
-  failed_rows: number
-  created_at?: string
-  updated_at?: string
-}
-
-/** Paginated row results for a batch payment job. */
-export interface BatchPaymentRowsResponse {
-  batch_id: string
-  rows: RowResult[]
-  page: number
-  page_
-
-/* … truncated 3757 chars — edit only what you need near the top … */
+  blob: Bl

@@ -227,34 +227,6 @@ export default function VerifyReceiptPage() {
 
           {result.valid && fields.length > 0 && (
             <CardContent>
-              <dl className="divide-y divide-border">
-                {fields.map(({ label, value }) => (
-                  <div
-                    key={label}
-                    className="flex flex-col gap-0.5 py-2.5 sm:flex-row sm:justify-between sm:gap-4"
-                  >
-                    <dt className="shrink-0 capitalize text-xs font-medium text-muted-foreground">
-                      {label}
-                    </dt>
-                    <dd className="break-all font-mono text-xs text-foreground sm:text-right">
-                      {value}
-                    </dd>
-                  </div>
-                ))}
-              </dl>
-            </CardContent>
-          )}
+              <dl className="divide-y divide
 
-          {!result.valid && (
-            <CardContent>
-              <p className="text-sm text-muted-foreground">
-                The signature does not match the receipt contents. The receipt may have been
-                tampered with or was signed with an unknown key.
-              </p>
-            </CardContent>
-          )}
-        </Card>
-      )}
-    </div>
-  )
-}
+/* … truncated 1025 chars — edit only what you need near the top … */

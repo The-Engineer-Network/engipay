@@ -25,13 +25,8 @@ export function ReceiptCard({ receipt, label = "Receipt", className = "" }: Rece
   const encoded = encodeURIComponent(json)
   const dataUri = `data:application/json;charset=utf-8,${encoded}`
 
-  // Build a stable file name from the receipt ID when available.
-  let filename = "receipt.json"
-  if ("receipt" in receipt) {
-    filename = `receipt-${receipt.receipt.receipt_id}.json`
-  } else if ("key_id" in receipt) {
-    filename = `receipt-${receipt.key_id}.json`
-  }
+  // Build a stable file name from the receipt key id.
+  const filename = `receipt-${receipt.key_id}.json`
 
   // Pre-fill the /verify page by encoding the JSON in the hash so it never
   // hits the server and no PII leaks into server logs.
